@@ -1,0 +1,17 @@
+# Rust builds and Tauri-generated schemas
+/src-tauri/target/
+/src-tauri/gen/schemas/
+
+# Dependencies and logs from the optional button material generator
+/tools/button-materials/node_modules/
+npm-debug.log*
+
+# Local environment overrides
+.env
+.env.*
+!.env.example
+
+# Desktop metadata
+.DS_Store
+Thumbs.db
+Desktop.ini

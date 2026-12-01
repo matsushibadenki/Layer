@@ -1,0 +1,54 @@
+[package]
+name = "layer"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+tauri = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+openssl = "0.10"
+uuid = { version = "1", features = ["v4"] }
+tempfile = "3"
+dirs = "6"
+dunce = "1"
+url = "2"
+open = "5"
+rfd = { version = "0.18", default-features = false, features = ["gtk3"] }
+
+anyhow = "1"
+async-trait = "0.1"
+futures-util = "0.3"
+percent-encoding = "2"
+quick-xml = "0.38"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+russh = { version = "0.44", features = ["openssl", "vendored-openssl"] }
+russh-keys = "0.44"
+russh-sftp = "2"
+ssh-key-ppk = { package = "ssh-key", version = "=0.7.0-rc.11", features = ["crypto", "ppk"] }
+suppaftp = { version = "10.0.2", features = ["tokio-rustls-ring"] }
+rustls-platform-verifier = "0.7"
+smb2 = "0.20"
+tokio = { version = "1", features = ["io-util", "sync", "time", "fs", "net"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tracing = "0.1"
+
+[dev-dependencies]
+rustls-pemfile = "2"
+
+[target.'cfg(unix)'.dependencies]
+xattr = "1"
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"

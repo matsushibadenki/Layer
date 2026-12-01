@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Layer</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <div id="app"><p class="empty">Layer</p></div>
+  <dialog id="label-dialog" aria-labelledby="label-title"></dialog>
+  <dialog id="toolbar-editor" aria-labelledby="toolbar-title"></dialog>
+  <dialog id="ai-dialog" aria-labelledby="ai-title"></dialog>
+  <dialog id="remote-dialog" aria-labelledby="remote-title"></dialog>
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <form method="dialog">
+      <strong id="dialog-title"></strong>
+      <input id="dialog-input" autocomplete="off" spellcheck="false">
+      <div class="dialog-actions">
+        <button value="cancel" id="cancel"></button>
+        <button value="confirm" id="confirm"></button>
+      </div>
+    </form>
+  </dialog>
+  <div role="status" id="status" class="message" hidden></div>
+</body>
+</html>

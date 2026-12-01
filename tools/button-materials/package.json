@@ -1,0 +1,7 @@
+{
+  "name": "layer-button-materials",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "node render.mjs" },
+  "devDependencies": { "three": "0.180.0", "pngjs": "5.0.0" }
+}

@@ -1,0 +1,5 @@
+{
+  "identifier": "preferences",
+  "windows": ["preferences"],
+  "permissions": ["core:window:allow-set-title", "core:event:default"]
+}

@@ -1,0 +1,5 @@
+{
+  "identifier": "desktop",
+  "windows": ["main", "files-*", "inspector-*"],
+  "permissions": ["core:event:default"]
+}
