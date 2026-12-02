@@ -52,6 +52,20 @@ impl S3Config {
     }
 }
 
+pub(crate) fn validated_endpoint(endpoint: &str) -> Result<url::Url> {
+    let parsed = url::Url::parse(endpoint).map_err(|_| anyhow!("remoteS3Endpoint"))?;
+    ensure!(
+        parsed.scheme() == "https"
+            && parsed.host_str().is_some()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "remoteS3Endpoint"
+    );
+    Ok(parsed)
+}
+
 #[derive(Clone)]
 pub struct S3Client {
     client: aws_sdk_s3::Client,
@@ -91,17 +105,7 @@ impl S3Client {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            let parsed = url::Url::parse(endpoint).map_err(|_| anyhow!("remoteS3Endpoint"))?;
-            ensure!(
-                parsed.scheme() == "https"
-                    && parsed.host_str().is_some()
-                    && parsed.username().is_empty()
-                    && parsed.password().is_none()
-                    && parsed.query().is_none()
-                    && parsed.fragment().is_none(),
-                "remoteS3Endpoint"
-            );
-            builder = builder.endpoint_url(parsed.as_str());
+            builder = builder.endpoint_url(validated_endpoint(endpoint)?.as_str());
         }
         Ok(Self {
             client: aws_sdk_s3::Client::from_conf(builder.build()),

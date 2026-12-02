@@ -3,6 +3,7 @@ export { folderIcon, colorLabels } from './folder-icons.js';
 
 const paths = {
   newWindow: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 9h18m-9 2v6m-3-3h6"/>',
+  toggleTabs: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18M9 5v5m6-5v5"/>',
   expand: '<path d="M3 12h18M7 8l-4 4 4 4m10-8 4 4-4 4"/>',
   space: '<path d="M4 7v10m16-10v10M8 12h8"/>',
   rail: '<rect x="3" y="3" width="18" height="18" rx="3"/><path d="M10 3v18M6 7h1m-1 5h1m-1 5h1"/>',
@@ -28,6 +29,8 @@ const paths = {
   home: '<path d="m3 11 9-8 9 8M6 9v11h12V9m-8 11v-6h4v6"/>',
   desktop: '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/>',
   bookmark: '<path d="M6 4h12v17l-6-4-6 4z"/>',
+  fileImport: '<path d="M12 3h3l4 4v13H6v-5M14 3v5h5M5 8l4 4 4-4m-4 4V4"/>',
+  fileExport: '<path d="M12 3h3l4 4v13H6v-5M14 3v5h5M5 8l4-4 4 4m-4-4v8"/>',
   transferQueue: '<path d="M4 7h15m-4-4 4 4-4 4m5 6H5m4-4-4 4 4 4"/>',
   uploadFolder: '<path d="M3 8V5h6l2 2h10v13H3zM12 16v-6m-3 3 3-3 3 3"/>',
   upload: '<path d="M12 15V3m-4 4 4-4 4 4M4 16v4h16v-4"/>',

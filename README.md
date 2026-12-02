@@ -27,7 +27,7 @@ cargo run --locked --manifest-path src-tauri/Cargo.toml -- .
 Install Xcode Command Line Tools on macOS. On Windows, use the MSVC Rust toolchain with Visual Studio C++ Build Tools, WebView2 and Perl for the vendored OpenSSL build. With the native toolchain ready, use the same Cargo entry point. [Tauri platform prerequisites](https://v2.tauri.app/start/prerequisites/)
 
 ```sh
-cargo run --locked --manifest-path src-tauri/Cargo.toml -- .
+	
 ```
 
 To run the Rust tests, use `cargo test --locked --manifest-path src-tauri/Cargo.toml`. To build a platform-specific package, install the Tauri v2 CLI, change to `src-tauri` and run `cargo tauri build`.

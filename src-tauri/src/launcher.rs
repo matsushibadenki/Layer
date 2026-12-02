@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Mutex,
 };
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Shortcut {
@@ -49,6 +49,30 @@ impl Default for Layout {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct SidebarOrder {
+    favorites: Vec<String>,
+    locations: Vec<String>,
+}
+
+impl Default for SidebarOrder {
+    fn default() -> Self {
+        let ids = |labels: &[&str]| labels.iter().map(|label| (*label).to_owned()).collect();
+        Self {
+            favorites: ids(&[
+                "home",
+                "desktop",
+                "documents",
+                "downloads",
+                "pictures",
+                "music",
+            ]),
+            locations: ids(&["root", "workspace"]),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Launcher {
     #[serde(default = "dirs::home_dir")]
     home: Option<PathBuf>,
@@ -58,6 +82,8 @@ pub struct Launcher {
     toolbar: Option<Vec<String>>,
     #[serde(default)]
     toolbar_version: u8,
+    #[serde(default)]
+    sidebar_order: SidebarOrder,
     visible: bool,
     items: Vec<Shortcut>,
 }
@@ -68,12 +94,15 @@ impl Default for Launcher {
             home: dirs::home_dir(),
             layout: Layout::default(),
             toolbar: None,
-            toolbar_version: 2,
+            toolbar_version: TOOLBAR_VERSION,
+            sidebar_order: SidebarOrder::default(),
             visible: true,
             items: Vec::new(),
         }
     }
 }
+
+const TOOLBAR_VERSION: u8 = 3;
 
 #[derive(Default)]
 pub struct Store(Mutex<()>);
@@ -91,9 +120,11 @@ fn read(path: &Path) -> Result<Launcher, String> {
             let mut launcher: Launcher =
                 serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
             if let Some(toolbar) = launcher.toolbar.as_mut() {
-                for (version, anchor, added) in
-                    [(1, "columns", "viewer"), (2, "viewer", "viewerGrid")]
-                {
+                for (version, anchor, added) in [
+                    (1, "columns", "viewer"),
+                    (2, "viewer", "viewerGrid"),
+                    (3, "newWindow", "toggleTabs"),
+                ] {
                     if launcher.toolbar_version >= version
                         || toolbar.len() >= 40
                         || toolbar.iter().any(|item| item == added)
@@ -105,7 +136,7 @@ fn read(path: &Path) -> Result<Launcher, String> {
                     }
                 }
             }
-            launcher.toolbar_version = launcher.toolbar_version.max(2);
+            launcher.toolbar_version = launcher.toolbar_version.max(TOOLBAR_VERSION);
             Ok(launcher)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Launcher::default()),
@@ -399,9 +430,61 @@ pub async fn set_launcher_home(
     update(&app, |state| state.home = Some(folder))
 }
 
+pub(crate) fn move_in_order(
+    order: &mut Vec<String>,
+    source: &str,
+    target: &str,
+    after: bool,
+) -> bool {
+    let Some(from) = order.iter().position(|item| item == source) else {
+        return false;
+    };
+    let Some(to) = order.iter().position(|item| item == target) else {
+        return false;
+    };
+    if from != to {
+        let item = order.remove(from);
+        order.insert(to - usize::from(from < to) + usize::from(after), item);
+    }
+    true
+}
+
+#[tauri::command]
+pub fn move_sidebar_place(
+    app: AppHandle,
+    group: String,
+    source: String,
+    target: String,
+    after: bool,
+) -> Result<(), String> {
+    let defaults = SidebarOrder::default();
+    let allowed = match group.as_str() {
+        "favorites" => defaults.favorites,
+        "locations" => defaults.locations,
+        _ => return Err("unsupported".into()),
+    };
+    if !allowed.contains(&source) || !allowed.contains(&target) {
+        return Err("missing".into());
+    }
+    let state = update(&app, |state| {
+        let order = if group == "favorites" {
+            &mut state.sidebar_order.favorites
+        } else {
+            &mut state.sidebar_order.locations
+        };
+        for id in allowed {
+            if !order.contains(&id) {
+                order.push(id);
+            }
+        }
+        move_in_order(order, &source, &target, after);
+    })?;
+    let _ = app.emit("sidebar-order-change", state.sidebar_order);
+    Ok(())
+}
+
 #[tauri::command]
 pub fn save_toolbar(app: AppHandle, items: Vec<String>) -> Result<(), String> {
-    use tauri::Emitter;
     let keys = [
         "launcher",
         "favorites",
@@ -415,6 +498,7 @@ pub fn save_toolbar(app: AppHandle, items: Vec<String>) -> Result<(), String> {
         "flex",
         "space",
         "newWindow",
+        "toggleTabs",
         "inspector",
         "server",
         "ai",
@@ -433,4 +517,27 @@ pub fn save_toolbar(app: AppHandle, items: Vec<String>) -> Result<(), String> {
     update(&app, |state| state.toolbar = Some(items.clone()))?;
     app.emit("toolbar-change", &items)
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{read, Launcher, TOOLBAR_VERSION};
+
+    #[test]
+    fn adds_tab_bar_button_to_legacy_toolbars_without_restoring_removed_buttons() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let toolbar = ["grid", "newWindow", "search"].map(str::to_owned).to_vec();
+        for (version, keys) in [
+            (2, ["grid", "newWindow", "toggleTabs", "search"].as_slice()),
+            (TOOLBAR_VERSION, ["grid", "newWindow", "search"].as_slice()),
+        ] {
+            let settings = Launcher {
+                toolbar: Some(toolbar.clone()),
+                toolbar_version: version,
+                ..Launcher::default()
+            };
+            std::fs::write(file.path(), serde_json::to_vec(&settings).unwrap()).unwrap();
+            assert_eq!(read(file.path()).unwrap().toolbar.unwrap(), keys);
+        }
+    }
 }

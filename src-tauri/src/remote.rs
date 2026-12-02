@@ -10,8 +10,8 @@ use crate::{
 };
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
-use std::{future::Future, time::Duration};
-use tauri::{AppHandle, State, WebviewWindow};
+use std::{collections::HashSet, future::Future, sync::Arc, time::Duration};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tokio::sync::Mutex;
 
 pub(crate) enum Client {
@@ -91,49 +91,76 @@ pub struct Connection {
 
 #[derive(Default)]
 pub struct RemoteState {
-    session: Mutex<Option<Session>>,
+    sessions: Mutex<Vec<Arc<ConnectionSession>>>,
+}
+
+struct ConnectionSession {
+    id: String,
+    key: String,
+    google: bool,
+    state: Mutex<Session>,
 }
 
 impl RemoteState {
-    pub(crate) async fn profile(
-        &self,
-        session_id: &str,
-    ) -> Result<(ServerProfile, String), String> {
-        let state = self.session.lock().await;
-        let session = state
-            .as_ref()
-            .filter(|session| session.id == session_id)
-            .ok_or("remoteDisconnected")?;
-        Ok((session.profile.clone(), session.server.clone()))
+    async fn session(&self, id: Option<&str>) -> Option<Arc<ConnectionSession>> {
+        self.sessions
+            .lock()
+            .await
+            .iter()
+            .rev()
+            .find(|session| id.is_none_or(|id| session.id == id))
+            .cloned()
     }
 
-    pub(crate) async fn active(&self) -> Option<(String, String)> {
-        let state = self.session.lock().await;
-        state
-            .as_ref()
-            .map(|session| (session.id.clone(), session.profile.identity()))
+    pub(crate) async fn profile(&self, id: &str) -> Result<(ServerProfile, String), String> {
+        let session = self.session(Some(id)).await.ok_or("remoteDisconnected")?;
+        let state = session.state.lock().await;
+        Ok((state.profile.clone(), state.server.clone()))
+    }
+
+    pub(crate) async fn connected(&self, id: &str) -> bool {
+        self.session(Some(id)).await.is_some()
+    }
+
+    pub(crate) async fn server_keys(&self) -> HashSet<String> {
+        self.sessions
+            .lock()
+            .await
+            .iter()
+            .map(|session| session.key.clone())
+            .collect()
+    }
+
+    pub(crate) async fn session_for_key(&self, key: &str) -> Option<String> {
+        self.sessions
+            .lock()
+            .await
+            .iter()
+            .rev()
+            .find(|session| session.key == key)
+            .map(|session| session.id.clone())
     }
 
     pub(crate) async fn refresh_after_upload(&self, session_id: &str) {
-        let mut state = self.session.lock().await;
-        if let Some(session) = state.as_mut().filter(|session| session.id == session_id) {
+        if let Some(connection) = self.session(Some(session_id)).await {
+            let mut session = connection.state.lock().await;
             if let Some(path) = session
                 .last_listing
                 .as_ref()
                 .map(|listing| listing.path.clone())
             {
-                let _ = listing(session, &path).await;
+                let _ = listing(&mut session, &path).await;
             }
         }
     }
 
     pub(crate) async fn transfer_client(&self, session_id: &str) -> Result<Client, String> {
-        let session = self.session.lock().await;
-        let session = session
-            .as_ref()
-            .filter(|value| value.id == session_id)
+        let session = self
+            .session(Some(session_id))
+            .await
             .ok_or("remoteDisconnected")?;
-        bounded(session.client.duplicate_for_transfer()).await
+        let state = session.state.lock().await;
+        bounded(state.client.duplicate_for_transfer()).await
     }
 }
 
@@ -145,10 +172,51 @@ struct Session {
     last_listing: Option<Listing>,
 }
 
-fn install_session(app: &AppHandle, current: &mut Option<Session>, session: Session) {
+#[derive(Clone, Serialize)]
+struct SessionChange<'a> {
+    session_id: &'a str,
+    connected: bool,
+}
+
+fn session_changed(app: &AppHandle, session_id: &str, connected: bool) {
+    let _ = app.emit(
+        "remote-session-changed",
+        SessionChange {
+            session_id,
+            connected,
+        },
+    );
+}
+
+async fn install_session(
+    app: &AppHandle,
+    remote: &RemoteState,
+    session: Session,
+    listing: &Listing,
+    owner: &str,
+) {
     let id = session.id.clone();
     let key = session.profile.identity();
-    *current = Some(session);
+    let google = matches!(&session.client, Client::GoogleDrive(_));
+    remote
+        .sessions
+        .lock()
+        .await
+        .push(Arc::new(ConnectionSession {
+            id: id.clone(),
+            key: key.clone(),
+            google,
+            state: Mutex::new(session),
+        }));
+    session_changed(app, &id, true);
+    let target = app
+        .get_webview_window(owner)
+        .or_else(|| app.get_webview_window("main"));
+    if let Some(window) = target {
+        let _ = app.emit_to(window.label(), "remote-location-opened", listing);
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
     crate::remote_jobs::schedule(app.clone(), id, key);
 }
 
@@ -163,7 +231,7 @@ pub struct Listing {
     google_path: Option<Vec<String>>,
 }
 
-fn checked_host(host: &str, port: u16) -> Result<&str> {
+pub(crate) fn checked_host(host: &str, port: u16) -> Result<&str> {
     let host = host.trim();
     let address = host
         .strip_prefix('[')
@@ -237,10 +305,11 @@ pub async fn probe_remote(host: String, port: u16) -> Result<String, String> {
 #[tauri::command]
 pub async fn connect_remote(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, RemoteState>,
     config: Connection,
 ) -> Result<Listing, String> {
-    let mut current = state.session.lock().await;
+    let owner = crate::preferences::browser_origin(&app, &window);
     let host = checked_host(&config.host, config.port)
         .map_err(|error| error.to_string())?
         .to_owned();
@@ -356,7 +425,7 @@ pub async fn connect_remote(
         },
     };
     let result = listing(&mut session, path).await?;
-    install_session(&app, &mut current, session);
+    install_session(&app, &state, session, &result, &owner).await;
     Ok(result)
 }
 
@@ -378,14 +447,15 @@ pub async fn choose_remote_ssh_key(window: WebviewWindow) -> Result<Option<Strin
 #[tauri::command]
 pub async fn connect_s3(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, RemoteState>,
     config: S3Config,
     start_path: String,
 ) -> Result<Listing, String> {
+    let owner = crate::preferences::browser_origin(&app, &window);
     let path = checked_path(&start_path)?;
     let profile = config.profile(path);
     let client = S3Client::new(config).map_err(|error| error.to_string())?;
-    let mut current = state.session.lock().await;
     let mut session = Session {
         id: uuid::Uuid::new_v4().to_string(),
         server: format!("s3://{}", client.bucket()),
@@ -394,7 +464,7 @@ pub async fn connect_s3(
         last_listing: None,
     };
     let result = listing(&mut session, path).await?;
-    install_session(&app, &mut current, session);
+    install_session(&app, &state, session, &result, &owner).await;
     Ok(result)
 }
 
@@ -403,27 +473,33 @@ pub async fn remote_use_bookmark(
     state: State<'_, RemoteState>,
     store: State<'_, crate::remote_store::Store>,
     id: String,
-) -> Result<bool, String> {
+) -> Result<Option<Listing>, String> {
     let bookmark = store.bookmark(&id).map_err(|_| "remoteBookmarkMissing")?;
-    let mut state = state.session.lock().await;
-    let Some(session) = state
-        .as_mut()
-        .filter(|session| session.profile.identity() == bookmark.profile.identity())
-    else {
-        return Ok(false);
+    let Some(id) = state.session_for_key(&bookmark.profile.identity()).await else {
+        return Ok(None);
     };
-    listing(session, checked_path(&bookmark.profile.start_path)?).await?;
-    Ok(true)
+    let Some(connection) = state.session(Some(&id)).await else {
+        return Ok(None);
+    };
+    let mut session = connection.state.lock().await;
+    let path = checked_path(&bookmark.profile.start_path)?;
+    let path = match &session.client {
+        Client::GoogleDrive(client) => bounded(client.resolve_bookmark_path(path)).await?,
+        _ => path.to_owned(),
+    };
+    listing(&mut session, &path).await.map(Some)
 }
 
 #[tauri::command]
-pub async fn remote_status(state: State<'_, RemoteState>) -> Result<Option<Listing>, String> {
-    Ok(state
-        .session
-        .lock()
-        .await
-        .as_ref()
-        .and_then(|session| session.last_listing.clone()))
+pub async fn remote_status(
+    state: State<'_, RemoteState>,
+    session_id: Option<String>,
+) -> Result<Option<Listing>, String> {
+    let Some(connection) = state.session(session_id.as_deref()).await else {
+        return Ok(None);
+    };
+    let result = connection.state.lock().await.last_listing.clone();
+    Ok(result)
 }
 
 #[tauri::command]
@@ -432,40 +508,54 @@ pub async fn browse_remote(
     path: String,
     session_id: Option<String>,
 ) -> Result<Listing, String> {
-    let mut current = state.session.lock().await;
-    let session = current
-        .as_mut()
-        .filter(|session| session_id.as_ref().is_none_or(|id| session.id == *id))
+    let connection = state
+        .session(session_id.as_deref())
+        .await
         .ok_or("remoteDisconnected")?;
-    listing(session, checked_path(&path)?).await
+    let mut session = connection.state.lock().await;
+    listing(&mut session, checked_path(&path)?).await
 }
 
 #[tauri::command]
-pub async fn disconnect_remote(state: State<'_, RemoteState>) -> Result<(), String> {
-    let session = state.session.lock().await.take();
-    if let Some(Session { client, .. }) = session {
-        let _ = bounded(async move {
-            match client {
-                Client::Ftp(mut client) => client.disconnect().await,
-                Client::Sftp(mut client) => client.disconnect().await,
-                Client::Smb(mut client) => client.disconnect().await,
-                Client::WebDav(mut client) => client.disconnect().await,
-                Client::S3(_) | Client::GoogleDrive(_) => Ok(()),
-            }
-        })
-        .await;
-    }
+pub async fn disconnect_remote(
+    app: AppHandle,
+    state: State<'_, RemoteState>,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    let connection = {
+        let mut sessions = state.sessions.lock().await;
+        let index = sessions
+            .iter()
+            .rposition(|session| session_id.as_ref().is_none_or(|id| &session.id == id));
+        match index {
+            Some(index) => sessions.remove(index),
+            None if session_id.is_none() => return Ok(()),
+            None => return Err("remoteDisconnected".into()),
+        }
+    };
+    session_changed(&app, &connection.id, false);
+    let mut session = connection.state.lock().await;
+    let _ = bounded(async {
+        match &mut session.client {
+            Client::Ftp(client) => client.disconnect().await,
+            Client::Sftp(client) => client.disconnect().await,
+            Client::Smb(client) => client.disconnect().await,
+            Client::WebDav(client) => client.disconnect().await,
+            Client::S3(_) | Client::GoogleDrive(_) => Ok(()),
+        }
+    })
+    .await;
     Ok(())
 }
 
-async fn clear_google_session(remote: &RemoteState) {
-    let mut current = remote.session.lock().await;
-    if current
-        .as_ref()
-        .is_some_and(|session| matches!(session.client, Client::GoogleDrive(_)))
-    {
-        *current = None;
-    }
+async fn clear_google_session(app: &AppHandle, remote: &RemoteState) {
+    let mut sessions = remote.sessions.lock().await;
+    sessions.retain(|session| {
+        if session.google {
+            session_changed(app, &session.id, false);
+        }
+        !session.google
+    });
 }
 
 #[tauri::command]
@@ -475,6 +565,7 @@ pub async fn google_drive_status(google: State<'_, GoogleState>) -> Result<Googl
 
 #[tauri::command]
 pub async fn import_google_drive_credentials(
+    app: AppHandle,
     window: WebviewWindow,
     google: State<'_, GoogleState>,
     remote: State<'_, RemoteState>,
@@ -494,13 +585,14 @@ pub async fn import_google_drive_credentials(
         .map_err(|_| "googleCredentials")?
         .map_err(|error| error.to_string())?;
         google.import(credentials).await;
-        clear_google_session(&remote).await;
+        clear_google_session(&app, &remote).await;
     }
     Ok(google.status().await)
 }
 
 #[tauri::command]
 pub async fn authorize_google_drive(
+    app: AppHandle,
     allow_upload: Option<bool>,
     google: State<'_, GoogleState>,
     remote: State<'_, RemoteState>,
@@ -510,53 +602,65 @@ pub async fn authorize_google_drive(
         .authorize(allow_upload.unwrap_or(false))
         .await
         .map_err(|error| error.to_string())?;
-    clear_google_session(&remote).await;
+    clear_google_session(&app, &remote).await;
     Ok(google.status().await)
 }
 
 #[tauri::command]
 pub async fn sign_out_google_drive(
+    app: AppHandle,
     google: State<'_, GoogleState>,
     remote: State<'_, RemoteState>,
 ) -> Result<GoogleStatus, String> {
     let _operation = google.flow.try_lock().map_err(|_| "googleBusy")?;
     google.disconnect().await;
-    clear_google_session(&remote).await;
+    clear_google_session(&app, &remote).await;
     Ok(google.status().await)
 }
 
 #[tauri::command]
 pub async fn connect_google_drive(
     app: AppHandle,
+    window: WebviewWindow,
     start_path: Option<String>,
     expected_account: Option<String>,
+    expected_email: Option<String>,
     google: State<'_, GoogleState>,
     remote: State<'_, RemoteState>,
 ) -> Result<Listing, String> {
     let _operation = google.flow.try_lock().map_err(|_| "googleBusy")?;
+    let owner = crate::preferences::browser_origin(&app, &window);
     let client = google.client().await.map_err(|error| error.to_string())?;
     let path = checked_path(start_path.as_deref().unwrap_or("/"))?;
     let account = client.identity();
     if expected_account
         .as_ref()
         .is_some_and(|expected| expected != &account)
+        || expected_account.is_none()
+            && expected_email.as_deref().is_some_and(|expected| {
+                !client
+                    .email()
+                    .is_some_and(|email| expected.eq_ignore_ascii_case(email))
+            })
     {
         return Err("remoteQueueMatchingServer".into());
     }
+    let path = bounded(client.resolve_bookmark_path(path)).await?;
     let mut session = Session {
         id: uuid::Uuid::new_v4().to_string(),
         profile: ServerProfile {
             protocol: "googleDrive".into(),
-            start_path: path.to_owned(),
+            start_path: path.clone(),
             account: Some(account),
+            username: client.email().unwrap_or_default().to_owned(),
             ..Default::default()
         },
         client: Client::GoogleDrive(client),
         server: "Google Drive".into(),
         last_listing: None,
     };
-    let root = listing(&mut session, path).await?;
-    install_session(&app, &mut *remote.session.lock().await, session);
+    let root = listing(&mut session, &path).await?;
+    install_session(&app, &remote, session, &root, &owner).await;
     Ok(root)
 }
 
@@ -564,13 +668,26 @@ pub async fn connect_google_drive(
 pub async fn open_google_drive_file(
     remote: State<'_, RemoteState>,
     component: String,
+    path: Option<String>,
+    session_id: Option<String>,
 ) -> Result<(), String> {
     let id = {
-        let current = remote.session.lock().await;
-        let session = current
-            .as_ref()
-            .filter(|session| matches!(session.client, Client::GoogleDrive(_)))
+        let connection = remote
+            .session(session_id.as_deref())
+            .await
+            .filter(|session| session.google)
             .ok_or("remoteDisconnected")?;
+        let mut session = connection.state.lock().await;
+        if let Some(path) = path.as_deref() {
+            let path = checked_path(path)?;
+            if session
+                .last_listing
+                .as_ref()
+                .is_none_or(|listing| listing.path != path)
+            {
+                listing(&mut session, path).await?;
+            }
+        }
         let visible_file = session.last_listing.as_ref().is_some_and(|listing| {
             listing.entries.iter().any(|entry| {
                 entry.file_type == FileEntryType::File

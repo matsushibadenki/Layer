@@ -496,12 +496,7 @@ pub(crate) fn schedule(app: AppHandle, session_id: String, key: String) {
         let _worker = store.worker.lock().await;
         let remote = app.state::<RemoteState>();
         let _lease = loop {
-            if !remote
-                .active()
-                .await
-                .as_ref()
-                .is_some_and(|(active, _)| active == &session_id)
-            {
+            if !remote.connected(&session_id).await {
                 return;
             }
             match store.try_lease() {
@@ -513,12 +508,7 @@ pub(crate) fn schedule(app: AppHandle, session_id: String, key: String) {
         if store.recover().is_err() {
             return;
         }
-        while remote
-            .active()
-            .await
-            .as_ref()
-            .is_some_and(|(active, _)| active == &session_id)
-        {
+        while remote.connected(&session_id).await {
             let Ok(Some(job)) = store.next(&key) else {
                 break;
             };
@@ -543,12 +533,12 @@ pub async fn remote_jobs(
     store: State<'_, Store>,
     remote: State<'_, RemoteState>,
 ) -> Result<Vec<Job>, String> {
-    let active = remote.active().await;
+    let keys = remote.server_keys().await;
     if let Ok(Some(_lease)) = store.try_lease() {
         let _ = store.recover();
     }
     store
-        .jobs(active.as_ref().map(|(_, key)| key.as_str()))
+        .jobs(|key| keys.contains(key))
         .map_err(|_| "remoteQueueStorage".into())
 }
 
@@ -559,7 +549,13 @@ pub async fn remote_resume_job(
     remote: State<'_, RemoteState>,
     id: String,
 ) -> Result<(), String> {
-    let (session, key) = remote.active().await.ok_or("remoteQueueMatchingServer")?;
+    let key = store
+        .job_server(&id)
+        .map_err(|_| "remoteQueueMatchingServer")?;
+    let session = remote
+        .session_for_key(&key)
+        .await
+        .ok_or("remoteQueueMatchingServer")?;
     store.resume(&id, &key).map_err(|error| error.to_string())?;
     schedule(app, session, key);
     Ok(())

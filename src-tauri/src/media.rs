@@ -15,6 +15,30 @@ pub fn for_path(path: &Path) -> Media {
     detect(path).unwrap_or_default()
 }
 
+pub fn root_volume_name() -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_foundation::{NSArray, NSString, NSURLVolumeNameKey, NSURL};
+        use std::sync::OnceLock;
+
+        static NAME: OnceLock<Option<String>> = OnceLock::new();
+        NAME.get_or_init(|| {
+            let url = NSURL::fileURLWithPath(&NSString::from_str("/"));
+            let key = unsafe { NSURLVolumeNameKey };
+            let keys = NSArray::from_slice(&[key]);
+            let values = url.resourceValuesForKeys_error(&keys).ok()?;
+            let name = values.objectForKey(key)?.downcast::<NSString>().ok()?;
+            let name = name.to_string();
+            (!name.is_empty()).then_some(name)
+        })
+        .as_deref()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn detect(path: &Path) -> Option<Media> {
     use objc2_foundation::{

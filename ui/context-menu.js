@@ -7,6 +7,7 @@ export function closeContextMenu(restore = false) {
   const { menu, anchor } = active;
   active = null;
   menu.remove();
+  if (anchor?.hasAttribute('aria-expanded')) anchor.setAttribute('aria-expanded', 'false');
   if (restore && anchor?.isConnected) anchor.focus({ preventScroll: true });
 }
 
@@ -18,6 +19,7 @@ export function showContextMenu(event, items, title, anchor, notify) {
   menu.setAttribute('role', 'menu');
   document.body.append(menu);
   active = { menu, anchor };
+  if (anchor.hasAttribute('aria-expanded')) anchor.setAttribute('aria-expanded', 'true');
   const rect = anchor.getBoundingClientRect();
   const x = event.clientX || rect.left, y = event.clientY || rect.bottom;
   const pages = [];
@@ -43,8 +45,10 @@ export function showContextMenu(event, items, title, anchor, notify) {
       if (item.checked != null) button.setAttribute('aria-checked', String(item.checked));
       const mark = document.createElement('span');
       mark.className = 'context-mark';
-      if (item.glyph) mark.innerHTML = icon(item.glyph);
-      else mark.textContent = item.checked ? '✓' : '';
+      const location = item.current != null;
+      if (item.current) button.setAttribute('aria-current', 'location');
+      if (item.glyph && !location) mark.innerHTML = icon(item.glyph);
+      else mark.textContent = item.checked || item.current ? '✓' : '';
       mark.setAttribute('aria-hidden', 'true');
       if (item.color) {
         button.dataset.color = item.color;
@@ -52,8 +56,18 @@ export function showContextMenu(event, items, title, anchor, notify) {
         button.append(mark);
       } else {
         const text = document.createElement('span');
+        text.className = 'context-caption';
         text.textContent = item.title;
-        button.append(mark, text);
+        text.dir = 'auto';
+        button.append(mark);
+        if (location) {
+          const glyph = document.createElement('span');
+          glyph.className = 'context-glyph';
+          glyph.setAttribute('aria-hidden', 'true');
+          glyph.innerHTML = icon(item.glyph);
+          button.append(glyph);
+        }
+        button.append(text);
       }
       if (item.children) {
         button.setAttribute('aria-haspopup', 'menu');

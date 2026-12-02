@@ -1,6 +1,3 @@
-import { icon } from './icons.js';
-import { windowBar } from './window-bar.js';
-
 const words = {
   en: ['Connect to Server', 'Protocol', 'Server', 'Port', 'Username', 'Password or key passphrase', 'Initial folder', 'SSH host fingerprint', 'Read fingerprint', 'Verify the fingerprint with your server administrator before connecting.', 'Private key path (optional)', 'Share', 'Domain (optional)', 'Guest / anonymous', 'Allow unencrypted FTP', 'Connect', 'Disconnect', 'Parent folder', 'Connection timed out.', 'Enter a hostname or IP address and a valid port.', 'FTP sends credentials without encryption. Explicit permission is required.', 'Enter a verified SSH host fingerprint.', 'The server is disconnected.', 'Close', 'Refresh', 'No items', 'Name', 'Size', 'Working…'],
   ja: ['サーバーへ接続', 'プロトコル', 'サーバー', 'ポート', 'ユーザー名', 'パスワード／鍵のパスフレーズ', '開始フォルダ', 'SSH ホスト鍵の指紋', '指紋を取得', '接続前にサーバー管理者から得た指紋と照合してください。', '秘密鍵のパス（任意）', '共有名', 'ドメイン（任意）', 'ゲスト／匿名', '暗号化なしの FTP を許可', '接続', '切断', '親フォルダ', '接続がタイムアウトしました。', 'ホスト名または IP アドレスと有効なポートを入力してください。', 'FTP の認証情報は暗号化されません。許可を選択してください。', '照合済みの SSH ホスト鍵の指紋を入力してください。', 'サーバーは切断されています。', '閉じる', '再読み込み', '項目がありません', '名前', 'サイズ', '処理中…'],
@@ -21,32 +18,54 @@ const isSsh = protocol => protocol === 'sftp' || protocol === 'cloudFtp';
 const formKind = protocol => Object.hasOwn(ports, protocol) ? 'network' : protocol;
 const networkFields = ['host', 'port', 'username', 'startPath', 'fingerprint', 'share', 'domain', 'keyPath', 'guest', 'allowPlain'];
 const s3Fields = ['bucket', 'region', 'endpoint', 'startPath', 'forcePathStyle'];
-const driveRoots = { 'my-drive': 'googleMyDrive', 'shared-with-me': 'googleSharedWithMe', 'shared-drives': 'googleSharedDrives' };
+export const driveRoots = { 'my-drive': 'googleMyDrive', 'shared-with-me': 'googleSharedWithMe', 'shared-drives': 'googleSharedDrives' };
 const errors = { remoteTimeout: 18, remoteInvalidHost: 19, remotePlain: 20, remoteFingerprintRequired: 21, remoteDisconnected: 22 };
 
-export function remoteLabel(locale) {
-  return words[locale][0];
-}
-
-export function remoteBrowser(invoke, locale, translate, dialog, configure, openSettings, openQueue) {
+export function remotePreferences(invoke, locale, translate, dialog) {
   let view;
+  let statusSessionId;
   let google = {};
   let protocolChoice;
   const drafts = {};
   let allowDriveUpload = false;
   let bookmark;
-  let refreshPending = false;
+  let bookmarks = [];
+  let bookmarkSessionId;
+  let loadingBookmark = 0;
+  let bookmarkForm;
+  let catalogRevision = 0;
+  let viewRevision = 0;
+  let pendingRequest;
+  let editing = false;
   const t = index => words[locale()][index];
   const get = selector => dialog.querySelector(selector);
-  const feedback = error => { get('.remote-error').textContent = error ? (errors[error] === undefined ? translate(String(error)) : t(errors[error])) : ''; };
+  const feedback = error => {
+    const status = get('.remote-error');
+    if (status) status.textContent = error ? (errors[error] === undefined ? translate(String(error)) : t(errors[error])) : '';
+  };
+  function syncBookmarkPicker() {
+    const picker = get('#remote-bookmark-picker');
+    if (!picker) return;
+    picker.replaceChildren(
+      new Option(translate('remoteBookmarkManual'), ''),
+      ...bookmarks.map(item => new Option(item.name, item.id))
+    );
+    picker.value = bookmarks.some(item => item.id === bookmark?.id) ? bookmark.id : '';
+    picker.disabled = !bookmarks.length || dialog.hasAttribute('aria-busy');
+  }
+  async function refreshBookmarks() {
+    const revision = ++catalogRevision;
+    const saved = await invoke('remote_bookmarks');
+    if (revision !== catalogRevision) return;
+    bookmarks = saved;
+    if (!loadingBookmark && !bookmarkForm && bookmark && !bookmarks.some(item => item.id === bookmark.id)) {
+      if (view) bookmark = undefined;
+      else await show({ id: null, edit: false, manual: true });
+    }
+    syncBookmarkPicker();
+  }
   function field(label, name, type = 'text', attributes = '') {
     return '<label><span>' + (typeof label === 'number' ? t(label) : translate(label)) + '</span><input name="' + name + '" type="' + type + '" ' + attributes + '></label>';
-  }
-  function control(index, name, glyph) {
-    return '<button type="button" class="tool" data-remote="' + name + '" aria-label="' + t(index) + '" title="' + t(index) + '">' + icon(glyph) + '</button>';
-  }
-  function actionButton(key, action, glyph) {
-    return '<button type="button" class="tool" data-remote="' + action + '" title="' + translate(key) + '" aria-label="' + translate(key) + '">' + icon(glyph) + '</button>';
   }
   function readProfile() {
     try { return JSON.parse(localStorage.getItem('layer-server-profile')) || {}; } catch { return {}; }
@@ -63,13 +82,12 @@ export function remoteBrowser(invoke, locale, translate, dialog, configure, open
   function s3Form() {
     return field('remoteS3Bucket', 'bucket', 'text', 'required spellcheck="false"') +
       field('remoteS3Region', 'region', 'text', 'required spellcheck="false" value="us-east-1"') +
-      field('remoteS3AccessKey', 'accessKeyId', 'text', 'required spellcheck="false"') +
-      field('remoteS3SecretKey', 'secretAccessKey', 'password', 'required') +
+      (bookmarkForm ? '' : field('remoteS3AccessKey', 'accessKeyId', 'text', 'required spellcheck="false"') +
+        field('remoteS3SecretKey', 'secretAccessKey', 'password', 'required') +
+        field('remoteS3Token', 'sessionToken', 'password')) +
       field('remoteS3EndpointField', 'endpoint', 'url', 'spellcheck="false" placeholder="https://"') +
-      field('remoteS3Token', 'sessionToken', 'password') +
       field('remoteS3Prefix', 'startPath', 'text', 'value="/" spellcheck="false"') +
-      '<label class="remote-check"><input name="forcePathStyle" type="checkbox">' + translate('remoteS3PathStyle') + '</label>' +
-      '<button type="submit">' + t(15) + '</button>';
+      '<label class="remote-check"><input name="forcePathStyle" type="checkbox">' + translate('remoteS3PathStyle') + '</label>';
   }
   function googleFields() {
     const button = (action, key, enabled) => '<button class="ai-control" type="button" data-remote="' + action +
@@ -81,31 +99,28 @@ export function remoteBrowser(invoke, locale, translate, dialog, configure, open
     return '<div class="google-settings"><p class="google-account" role="status"></p>' + permission + '<div class="google-actions">' +
       button('googleImport', 'googleImport', true) +
       (google.authorized ? button('googleSignOut', 'googleSignOut', true) : button('googleAuthorize', 'googleAuthorize', google.configured)) +
-      '</div><button class="ai-control" type="submit"' + (google.authorized ? '' : ' disabled') + '>' + t(15) + '</button></div>';
+      '</div></div>';
   }
   function render() {
     const saved = bookmark?.profile ?? readProfile();
     protocolChoice ||= Object.hasOwn(protocols, saved.protocol) ? saved.protocol : 'sftp';
     const kind = formKind(protocolChoice);
-    dialog.innerHTML = (configure ? '' : windowBar({ title: t(0), titleId: 'remote-title', closeLabel: t(23) }) +
-      '<div class="window-dialog-body">') +
+    dialog.innerHTML = (bookmarkForm ? '' : '<label class="remote-bookmark-picker"><span>' +
+      translate('remoteBookmarkPicker') + '</span><select id="remote-bookmark-picker"></select></label>') +
       '<p class="remote-error" role="status"></p>' +
-      (view ? '<div class="remote-location">' + (configure ? '' : control(17, 'up', 'back') + control(24, 'refresh', 'refresh')) +
-        '<strong></strong>' + (configure ? '' :
-          (view.can_upload ? actionButton('remoteUpload', 'upload', 'upload') + actionButton('remoteUploadFolder', 'uploadFolder', 'uploadFolder') : '') +
-          actionButton('remoteBookmarkAdd', 'bookmark', 'bookmark') + actionButton('remoteQueue', 'queue', 'transferQueue')) +
+      (view ? '<div class="remote-location"><strong></strong>' +
         '<button type="button" data-remote="disconnect">' + t(16) + '</button>' +
-        (configure && view.google_path ? '<button type="button" data-remote="googleSignOut">' + translate('googleSignOut') + '</button>' : '') + '</div>' +
-        (configure ? '' : '<form class="remote-bookmark-form" hidden><label>' + translate('name') +
-          '<input name="bookmarkName" maxlength="120" required></label><button type="submit">' + translate('save') +
-          '</button></form><div class="remote-list"><div class="remote-columns"><span>' + t(26) +
-          '</span><span>' + t(27) + '</span></div><div class="remote-results"></div></div>') : !configure ?
-        '<button type="button" class="ai-control" data-remote="settings">' + translate('settings') + '</button>' :
-        '<form class="remote-form" autocomplete="off"><label>' + t(1) + '<select name="protocol">' +
+        '<button type="button" data-remote="changeServer">' + t(0) + '</button>' +
+        (view.google_path ? '<button type="button" data-remote="googleSignOut">' + translate('googleSignOut') + '</button>' : '') + '</div>' :
+        '<form class="remote-form" autocomplete="off">' +
+        (bookmarkForm ? field('remoteBookmarkName', 'bookmarkName', 'text', 'required maxlength="120"') : '') +
+        '<label>' + t(1) + '<select name="protocol">' +
         Object.entries(protocols).map(([value, name]) => '<option value="' + value + '">' + name + '</option>').join('') +
-        '</select></label>' + (kind === 'googleDrive' ? googleFields() : kind === 's3' ? s3Form() : field(2, 'host', 'text', 'required spellcheck="false" placeholder="server.example"') +
+        '</select></label>' + (kind === 'googleDrive' ?
+          (bookmarkForm ? field(6, 'startPath', 'text', 'value="/" spellcheck="false"') : googleFields()) :
+          kind === 's3' ? s3Form() : field(2, 'host', 'text', 'required spellcheck="false" placeholder="server.example"') +
         field(3, 'port', 'number', 'min="1" max="65535" required value="' + ports[protocolChoice] + '"') +
-        field(4, 'username') + field(5, 'password', 'password') +
+        field(4, 'username') + (bookmarkForm ? '' : field(5, 'password', 'password')) +
         field(6, 'startPath', 'text', 'required value="/" spellcheck="false"') +
         '<div class="remote-auth" data-protocols="sftp cloudFtp">' + field(7, 'fingerprint', 'text', 'spellcheck="false"') +
         '<button type="button" data-remote="probe">' + t(8) + '</button><code class="remote-fingerprint" hidden></code><small>' + t(9) + '</small>' + field(10, 'keyPath', 'text', 'spellcheck="false"') +
@@ -114,57 +129,24 @@ export function remoteBrowser(invoke, locale, translate, dialog, configure, open
         '<section class="remote-keys" hidden aria-label="' + translate('remoteSshKeys') + '"></section></div>' +
         '<div class="remote-auth" data-protocols="smb">' + field(11, 'share') + field(12, 'domain') + '</div>' +
         '<label class="remote-check" data-protocols="ftp ftps smb"><input name="guest" type="checkbox">' + t(13) + '</label>' +
-        '<label class="remote-check" data-protocols="ftp"><input name="allowPlain" type="checkbox">' + t(14) + '</label>' +
-        '<button type="submit">' + t(15) + '</button>') + '</form>') + (configure ? '' : '</div>');
+        '<label class="remote-check" data-protocols="ftp"><input name="allowPlain" type="checkbox">' + t(14) + '</label>') +
+        (bookmarkForm ? '<div class="bookmark-form-actions"><button type="button" class="ai-control" data-remote="cancelBookmark">' +
+          translate('cancel') + '</button><button type="submit" class="ai-control">' + translate('save') + '</button></div>' :
+          '<button type="submit"' + (kind !== 'googleDrive' || google.authorized ? '' : ' disabled') + '>' + t(15) + '</button>') + '</form>');
+    syncBookmarkPicker();
     if (view) {
       const names = view.google_path;
       const displayPath = names ? '/' + names.map((name, index) => index === 0 && driveRoots[name] ? translate(driveRoots[name]) : name).join(' / ') : view.path;
       const location = get('.remote-location strong');
       location.textContent = view.server + '  ' + displayPath;
       location.title = location.textContent;
-      if (configure) return;
-      get('[data-remote=up]').disabled = view.path === '/';
-      const results = get('.remote-results');
-      for (const item of view.entries) {
-        const component = item.path_component ?? item.name;
-        const folder = item.file_type === 'Directory';
-        const browsable = folder && !/[\\/\0\r\n]/.test(component) && !['.', '..'].includes(component);
-        const openGoogle = Boolean(view.google_path) && item.file_type === 'File' && item.path_component;
-        const row = document.createElement('div');
-        row.className = 'remote-entry';
-        const primary = document.createElement(browsable || openGoogle ? 'button' : 'span');
-        primary.className = 'item-name remote-item';
-        primary.innerHTML = icon(folder ? 'folder' : 'file') + '<span></span>';
-        const root = view.google_path && view.path === '/' && driveRoots[component];
-        const name = root ? translate(root) : item.name;
-        primary.lastElementChild.textContent = name;
-        primary.title = openGoogle ? name + ' · ' + translate('googleOpen') : name;
-        if (openGoogle) {
-          primary.type = 'button';
-          primary.dataset.googleOpen = component;
-        }
-        if (browsable) {
-          primary.type = 'button';
-          primary.dataset.remotePath = (view.path === '/' ? '' : view.path) + '/' + component;
-        }
-        const size = document.createElement('span');
-        size.textContent = folder || (openGoogle && item.size === 0) ? '—' : new Intl.NumberFormat(locale()).format(item.size) + ' B';
-        row.append(primary, size);
-        const downloadable = item.file_type === 'File' || (browsable && !(view.google_path && view.path === '/'));
-        if (downloadable && !/[\\/\0\r\n]/.test(component) && !['.', '..'].includes(component)) {
-          const key = folder ? 'remoteDownloadFolder' : 'remoteDownload';
-          row.insertAdjacentHTML('beforeend', actionButton(key, folder ? 'downloadFolder' : 'download', 'downloads'));
-          const download = row.lastElementChild;
-          download.dataset.component = component;
-          download.setAttribute('aria-label', translate(key) + ' ' + name);
-        }
-        results.append(row);
-      }
-      if (!view.entries.length) results.textContent = t(25);
-    } else if (configure) {
+    } else {
       const form = get('form');
       form.elements.protocol.value = protocolChoice;
-      if (kind === 'googleDrive') {
+      if (bookmarkForm) form.elements.bookmarkName.value = bookmarkForm.name;
+      if (kind === 'googleDrive' && bookmarkForm) {
+        form.elements.startPath.value = bookmarkForm.drivePath ?? bookmark?.profile.startPath ?? '/';
+      } else if (kind === 'googleDrive') {
         get('.google-account').textContent = google.email || translate(google.authorized ? 'googleSignedIn' : google.configured ? 'googleCredentialsReady' : 'googleCredentialsNeeded');
       } else {
         const values = bookmark ? saved : kind === 's3' ? drafts.s3 || saved.s3 || {} : drafts.network || saved;
@@ -184,7 +166,7 @@ export function remoteBrowser(invoke, locale, translate, dialog, configure, open
     const protocol = form.elements.protocol.value;
     if (resetPort) {
       form.elements.port.value = ports[protocol];
-      form.elements.password.value = '';
+      if (form.elements.password) form.elements.password.value = '';
       form.elements.fingerprint.value = '';
       get('.remote-fingerprint').hidden = true;
       form.elements.allowPlain.checked = false;
@@ -193,14 +175,16 @@ export function remoteBrowser(invoke, locale, translate, dialog, configure, open
       group.hidden = !group.dataset.protocols.split(' ').includes(protocol);
     }
     const cloud = protocol === 'cloudFtp';
-    form.elements.fingerprint.required = isSsh(protocol);
-    form.elements.keyPath.required = cloud;
-    form.elements.username.required = cloud;
+    form.elements.fingerprint.required = !bookmarkForm && isSsh(protocol);
+    form.elements.keyPath.required = !bookmarkForm && cloud;
+    form.elements.username.required = !bookmarkForm && cloud;
     form.elements.keyPath.previousElementSibling.textContent = cloud ? translate('remoteCloudKey') : t(10);
-    form.elements.password.previousElementSibling.textContent = cloud ? translate('remoteCloudPassphrase') : t(5);
+    const password = form.elements.password;
+    if (password) password.previousElementSibling.textContent = cloud ? translate('remoteCloudPassphrase') : t(5);
     form.elements.share.required = protocol === 'smb';
   }
   async function request(command, args, onSuccess, working = t(28)) {
+    viewRevision++;
     dialog.setAttribute('aria-busy', 'true');
     const controls = [...dialog.querySelectorAll('button, input, select')].filter(el => !el.disabled);
     controls.forEach(el => { el.disabled = true; });
@@ -214,13 +198,14 @@ export function remoteBrowser(invoke, locale, translate, dialog, configure, open
     finally {
       controls.forEach(el => { el.disabled = false; });
       dialog.removeAttribute('aria-busy');
-      if (refreshPending) {
-        refreshPending = false;
-        if (dialog.open) sync().catch(feedback);
+      syncBookmarkPicker();
+      if (pendingRequest) {
+        const next = pendingRequest;
+        pendingRequest = undefined;
+        show(next).catch(feedback);
       }
     }
   }
-  const browse = path => request('browse_remote', { path, sessionId: view.session_id }, result => { view = result; render(); });
   function loadKeys() {
     request('ssh_keys_list', {}, keys => {
       const panel = get('.remote-keys');
@@ -265,15 +250,22 @@ export function remoteBrowser(invoke, locale, translate, dialog, configure, open
     get('.remote-keys').hidden = true;
     get('[data-remote=keys]').setAttribute('aria-expanded', 'false');
   }
-  dialog.addEventListener('cancel', event => {
-    if (dialog.hasAttribute('aria-busy')) event.preventDefault();
-  });
-  dialog.addEventListener('close', () => {
-    for (const input of dialog.querySelectorAll('input[type=password]')) input.value = '';
+  dialog.addEventListener('input', event => {
+    if (bookmarkForm && event.target.name === 'bookmarkName') bookmarkForm.name = event.target.value;
+    if (bookmarkForm && protocolChoice === 'googleDrive' && event.target.name === 'startPath') {
+      bookmarkForm.drivePath = event.target.value;
+    }
   });
   dialog.addEventListener('change', event => {
+    if (event.target.id === 'remote-bookmark-picker') {
+      show({ id: event.target.value || null, edit: false, manual: true }).then(() => {
+        if (document.activeElement === document.body) get('#remote-bookmark-picker')?.focus({ preventScroll: true });
+      }).catch(error => { syncBookmarkPicker(); feedback(error); });
+      return;
+    }
     if (event.target.name === 'allowDriveUpload') allowDriveUpload = event.target.checked;
     if (event.target.name === 'protocol') {
+      viewRevision++;
       const next = event.target.value;
       const previousKind = formKind(protocolChoice);
       const nextKind = formKind(next);
@@ -283,15 +275,24 @@ export function remoteBrowser(invoke, locale, translate, dialog, configure, open
         if (previousKind === 'network') values.networkProtocol = protocolChoice;
         drafts[previousKind] = values;
       }
-      if (next !== protocolChoice) bookmark = undefined;
+      if (bookmarkForm && previousKind === 'googleDrive') {
+        bookmarkForm.drivePath = get('form').elements.startPath.value;
+      }
+      if (next !== protocolChoice) {
+        bookmark = undefined;
+        bookmarkSessionId = undefined;
+      }
       protocolChoice = next;
       if (crossing) {
         render();
         get('[name=protocol]').focus();
-        if (next === 'googleDrive') {
+        if (next === 'googleDrive' && !bookmarkForm) {
           request('google_drive_status', {}, result => { google = result; render(); });
         }
-      } else updateProtocol(true);
+      } else {
+        updateProtocol(true);
+        syncBookmarkPicker();
+      }
     }
     if (['host', 'port'].includes(event.target.name)) {
       const fingerprint = get('[name=fingerprint]');
@@ -302,11 +303,6 @@ export function remoteBrowser(invoke, locale, translate, dialog, configure, open
   dialog.addEventListener('click', event => {
     const button = event.target.closest('button');
     if (!button || button.disabled || dialog.hasAttribute('aria-busy')) return;
-    if (button.dataset.remotePath) { browse(button.dataset.remotePath); return; }
-    if (button.dataset.googleOpen) {
-      request('open_google_drive_file', { component: button.dataset.googleOpen }, () => {});
-      return;
-    }
     const updateGoogle = result => { google = result; view = undefined; render(); };
     switch (button.dataset.remote) {
       case 'googleImport': request('import_google_drive_credentials', {}, updateGoogle); break;
@@ -314,36 +310,16 @@ export function remoteBrowser(invoke, locale, translate, dialog, configure, open
       case 'googleSignOut':
         request('sign_out_google_drive', {}, result => { allowDriveUpload = false; updateGoogle(result); });
         break;
-      case 'settings': openSettings(); break;
-      case 'disconnect': request('disconnect_remote', {}, () => { view = undefined; render(); }); break;
-      case 'refresh': browse(view.path); break;
-      case 'up': browse(view.path.slice(0, view.path.lastIndexOf('/')) || '/'); break;
-      case 'queue':
-        dialog.close();
-        openQueue();
+      case 'disconnect':
+        request('disconnect_remote', { sessionId: view.session_id }, () => { view = undefined; render(); });
         break;
-      case 'bookmark': {
-        const form = get('.remote-bookmark-form');
-        form.hidden = !form.hidden;
-        if (!form.hidden) {
-          form.elements.bookmarkName.value ||= view.server.slice(0, 120);
-          form.elements.bookmarkName.select();
-        }
+      case 'cancelBookmark':
+        bookmarkForm = undefined;
+        bookmark = undefined;
+        sync().catch(feedback);
         break;
-      }
-      case 'upload':
-      case 'uploadFolder':
-        request('queue_remote_upload', { path: view.path, sessionId: view.session_id,
-          folder: button.dataset.remote === 'uploadFolder' }, count => {
-          if (count) get('.remote-error').textContent = translate('remoteQueueAdded');
-        });
-        break;
-      case 'download':
-      case 'downloadFolder':
-        request('queue_remote_download', { path: view.path, sessionId: view.session_id,
-          component: button.dataset.component, folder: button.dataset.remote === 'downloadFolder' }, added => {
-          if (added) get('.remote-error').textContent = translate('remoteQueueAdded');
-        });
+      case 'changeServer':
+        show({ id: null, edit: false, manual: true }).then(() => get('[name=protocol]')?.focus()).catch(feedback);
         break;
       case 'keys':
         if (get('.remote-keys').hidden) loadKeys();
@@ -376,20 +352,28 @@ export function remoteBrowser(invoke, locale, translate, dialog, configure, open
   dialog.addEventListener('submit', event => {
     event.preventDefault();
     if (dialog.hasAttribute('aria-busy')) return;
-    if (event.target.matches('.remote-bookmark-form')) {
-      request('remote_bookmark_save', { sessionId: view.session_id, path: view.path,
-        name: event.target.elements.bookmarkName.value }, () => {
-        event.target.hidden = true;
-        get('.remote-error').textContent = translate('remoteBookmarkSaved');
+    const values = Object.fromEntries(new FormData(event.target));
+    const protocol = values.protocol;
+    if (bookmarkForm) {
+      const { host, username, startPath, share, domain, fingerprint, keyPath, bucket, region, endpoint } = values;
+      const profile = { protocol, host, port: values.port ? Number(values.port) : 0, username, startPath,
+        share, domain, fingerprint, keyPath, bucket, region, endpoint,
+        guest: values.guest === 'on', allowPlain: values.allowPlain === 'on', forcePathStyle: values.forcePathStyle === 'on' };
+      request('remote_bookmark_put', { id: bookmarkForm.id, name: values.bookmarkName, profile }, async () => {
+        bookmark = undefined;
+        bookmarkForm = undefined;
+        view = await invoke('remote_status', { sessionId: statusSessionId }) || undefined;
+        render();
+        feedback('remoteBookmarkSaved');
       });
       return;
     }
-    const values = Object.fromEntries(new FormData(event.target));
-    const protocol = values.protocol;
     if (protocol === 'googleDrive') {
-      request('connect_google_drive', { startPath: bookmark?.profile.startPath, expectedAccount: bookmark?.profile.account }, result => {
-        bookmark = undefined;
+      request('connect_google_drive', { startPath: bookmark?.profile.startPath, expectedAccount: bookmark?.profile.account, expectedEmail: bookmark?.profile.username || undefined }, result => {
         saveProfile({ ...readProfile(), protocol });
+        editing = false;
+        bookmarkSessionId = bookmark ? result.session_id : undefined;
+        statusSessionId = result.session_id;
         view = result;
         render();
       });
@@ -404,9 +388,11 @@ export function remoteBrowser(invoke, locale, translate, dialog, configure, open
       event.target.elements.secretAccessKey.value = '';
       event.target.elements.sessionToken.value = '';
       request('connect_s3', { config, startPath }, result => {
-        bookmark = undefined;
         drafts.s3 = { bucket, region, endpoint, startPath, forcePathStyle };
         saveProfile({ ...readProfile(), protocol, s3: drafts.s3 });
+        editing = false;
+        bookmarkSessionId = bookmark ? result.session_id : undefined;
+        statusSessionId = result.session_id;
         view = result;
         render();
       });
@@ -419,39 +405,72 @@ export function remoteBrowser(invoke, locale, translate, dialog, configure, open
       keyPath: isSsh(protocol) ? values.keyPath : null };
     event.target.elements.password.value = '';
     request('connect_remote', { config }, result => {
-      bookmark = undefined;
       drafts.network = Object.fromEntries(networkFields.map(field => [field, values[field]]));
       drafts.network.guest = config.guest;
       drafts.network.allowPlain = config.allowPlain;
       drafts.network.networkProtocol = protocol;
       saveProfile({ ...readProfile(), ...drafts.network, protocol });
+      editing = false;
+      bookmarkSessionId = bookmark ? result.session_id : undefined;
+      statusSessionId = result.session_id;
       view = result;
       render();
     });
   });
-  async function sync() {
+  async function sync(revision = ++viewRevision) {
     if (dialog.hasAttribute('aria-busy')) return;
-    const status = await invoke('remote_status');
-    view = bookmark ? undefined : status || undefined;
-    if (configure) {
-      if (view?.google_path) protocolChoice = 'googleDrive';
-      if ((protocolChoice || readProfile().protocol) === 'googleDrive') google = await invoke('google_drive_status');
+    if (bookmarkForm) {
+      view = undefined;
+      render();
+      return;
     }
+    const status = editing ? undefined : await invoke('remote_status', { sessionId: statusSessionId });
+    if (revision !== viewRevision) return;
+    const protocol = status?.google_path ? 'googleDrive' : protocolChoice;
+    if ((protocol || readProfile().protocol) === 'googleDrive') {
+      const account = await invoke('google_drive_status');
+      if (revision !== viewRevision) return;
+      google = account;
+    }
+    if (status && bookmarkSessionId && status.session_id !== bookmarkSessionId) {
+      bookmark = undefined;
+      bookmarkSessionId = undefined;
+    }
+    protocolChoice = protocol;
+    view = status || undefined;
     render();
   }
   window.addEventListener('focus', () => {
-    if (dialog.open || (configure && dialog.isConnected && view)) sync().catch(feedback);
+    if (dialog.isConnected && view) show().catch(feedback);
   });
-  return async bookmarkId => {
+  async function show(request) {
     if (dialog.hasAttribute('aria-busy')) {
-      if (!configure) refreshPending = true;
+      if (request) pendingRequest = request;
       return;
     }
-    if (configure && bookmarkId) {
-      bookmark = await invoke('remote_bookmark_get', { id: bookmarkId });
-      protocolChoice = bookmark.profile.protocol;
+    if (!request) {
+      if (!loadingBookmark) await sync();
+      return;
     }
-    await sync();
-    if (!configure && !dialog.open) dialog.showModal();
-  };
+    const revision = ++viewRevision;
+    loadingBookmark = revision;
+    try {
+      const { id, edit, manual, sessionId } = request;
+      if (!manual) statusSessionId = sessionId;
+      const saved = id ? bookmarks.find(item => item.id === id) ?? await invoke('remote_bookmark_get', { id }) : undefined;
+      if (revision !== viewRevision) return;
+      bookmark = saved;
+      bookmarkSessionId = undefined;
+      bookmarkForm = edit ? { id, name: bookmark?.name ?? '' } : undefined;
+      protocolChoice = bookmark?.profile.protocol;
+      editing = !edit && (Boolean(id) || manual === true);
+      drafts.network = drafts.s3 = undefined;
+      for (const field of dialog.querySelectorAll('input[type=password]')) field.value = '';
+      await sync(revision);
+      if (revision === viewRevision && bookmarkForm) get('[name=bookmarkName]')?.focus();
+    } finally {
+      if (loadingBookmark === revision) loadingBookmark = 0;
+    }
+  }
+  return { show, refreshBookmarks };
 }

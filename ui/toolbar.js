@@ -1,12 +1,13 @@
 import { icon } from './icons.js';
 import { windowBar } from './window-bar.js';
 
-const defaults = ['launcher', 'favorites', 'back', 'forward', 'grid', 'list', 'columns', 'viewer', 'viewerGrid', 'flex', 'newWindow', 'inspector', 'server', 'ai', 'settings', 'search'];
-const choices = [...defaults, 'space'];
+const defaults = ['launcher', 'favorites', 'back', 'forward', 'grid', 'list', 'columns', 'viewer', 'viewerGrid', 'flex', 'newWindow', 'toggleTabs', 'inspector', 'server', 'ai', 'settings', 'search'];
 const glyphs = { launcher: 'rail', favorites: 'sidebar', flex: 'expand', space: 'space', server: 'network' };
 export function toolbarEditor({ invoke, demo, label, render, notify }) {
   const sheet = document.querySelector('#toolbar-editor');
-  let items = [...defaults], draft = [], selected = -1, drag;
+  const defaultItems = demo ? defaults.filter(key => key !== 'toggleTabs') : defaults;
+  const choices = [...defaultItems, 'space'];
+  let items = [...defaultItems], draft = [], selected = -1, drag;
   const spacer = key => ['space','flex'].includes(key);
   function load(saved) {
     if (demo) try {
@@ -19,7 +20,7 @@ export function toolbarEditor({ invoke, demo, label, render, notify }) {
         saved.splice(saved.indexOf('viewer') + 1, 0, 'viewerGrid');
       }
     } catch {}
-    items = Array.isArray(saved) ? saved.filter(key => choices.includes(key)) : [...defaults];
+    items = Array.isArray(saved) ? saved.filter(key => choices.includes(key)) : [...defaultItems];
   }
   function draw() {
     const chip = (key, index, palette) => '<button type="button" draggable="true" class="toolbar-chip" ' +
@@ -59,7 +60,7 @@ export function toolbarEditor({ invoke, demo, label, render, notify }) {
     if (edit === 'right') move(selected, selected + 1);
     if (edit === 'remove') remove(selected);
     if (edit === 'cancel') { sheet.close(); return; }
-    if (edit === 'reset') { draft = [...defaults]; selected = -1; }
+    if (edit === 'reset') { draft = [...defaultItems]; selected = -1; }
     if (edit === 'save') {
       try {
         if (demo) localStorage.setItem('layer-demo-toolbar', JSON.stringify({ version: 2, items: draft }));

@@ -9,6 +9,30 @@ use std::{
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 type Doc = Arc<Mutex<Document>>;
+const FIRST_TAB: &str = "0";
+
+struct BrowserTabs {
+    active: String,
+    tab_bar_visible: bool,
+    documents: HashMap<String, Doc>,
+}
+
+impl BrowserTabs {
+    fn new(document: Document) -> Self {
+        let id = FIRST_TAB.to_owned();
+        Self {
+            active: id.clone(),
+            tab_bar_visible: true,
+            documents: HashMap::from([(id, Arc::new(Mutex::new(document)))]),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct TabSnapshot {
+    id: String,
+    document: Snapshot,
+}
 
 struct Drag {
     token: String,
@@ -17,7 +41,7 @@ struct Drag {
 }
 
 pub struct Browsers {
-    documents: Mutex<HashMap<String, Doc>>,
+    documents: Mutex<HashMap<String, BrowserTabs>>,
     pub clipboard: Arc<Mutex<Clipboard>>,
     drag: Mutex<Option<Drag>>,
 }
@@ -25,7 +49,7 @@ pub struct Browsers {
 impl Browsers {
     pub fn new(path: PathBuf) -> Self {
         let clipboard = Arc::new(Mutex::new(Clipboard::default()));
-        let main = Arc::new(Mutex::new(Document::new(path, clipboard.clone())));
+        let main = BrowserTabs::new(Document::new(path, clipboard.clone()));
         Self {
             documents: Mutex::new(HashMap::from([("main".into(), main)])),
             clipboard,
@@ -34,12 +58,23 @@ impl Browsers {
     }
 
     pub fn get(&self, owner: &str) -> Result<Doc, String> {
-        self.documents
-            .lock()
-            .map_err(|e| e.to_string())?
-            .get(owner)
-            .cloned()
-            .ok_or_else(|| "missing".into())
+        self.tab(owner, None).map(|(_, doc)| doc)
+    }
+
+    pub fn tab(&self, owner: &str, id: Option<&str>) -> Result<(String, Doc), String> {
+        let registry = self.documents.lock().map_err(|e| e.to_string())?;
+        let browser = registry.get(owner).ok_or("missing")?;
+        let id = id.unwrap_or(&browser.active);
+        let document = browser.documents.get(id).cloned().ok_or("missing")?;
+        Ok((id.to_owned(), document))
+    }
+
+    pub fn is_active(&self, owner: &str, id: &str) -> bool {
+        self.documents.lock().is_ok_and(|registry| {
+            registry
+                .get(owner)
+                .is_some_and(|browser| browser.active == id)
+        })
     }
 
     pub fn take_drag(&self, token: &str) -> Result<Vec<PathBuf>, String> {
@@ -79,7 +114,7 @@ pub async fn new_file_window(app: AppHandle, window: WebviewWindow) -> Result<()
         .documents
         .lock()
         .map_err(|e| e.to_string())?
-        .insert(label.clone(), Arc::new(Mutex::new(doc)));
+        .insert(label.clone(), BrowserTabs::new(doc));
     let builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
         .title("Layer")
         .inner_size(1100.0, 720.0)
@@ -102,6 +137,122 @@ pub async fn new_file_window(app: AppHandle, window: WebviewWindow) -> Result<()
             .remove(&label);
         return Err(error.to_string());
     }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn file_tab_bar_visibility(
+    window: WebviewWindow,
+    browsers: tauri::State<'_, Browsers>,
+    toggle: bool,
+) -> Result<bool, String> {
+    let mut registry = browsers.documents.lock().map_err(|e| e.to_string())?;
+    let browser = registry.get_mut(window.label()).ok_or("missing")?;
+    if toggle {
+        browser.tab_bar_visible = !browser.tab_bar_visible;
+    }
+    Ok(browser.tab_bar_visible)
+}
+
+#[tauri::command]
+pub async fn new_file_tab(
+    app: AppHandle,
+    window: WebviewWindow,
+    path: Option<String>,
+) -> Result<TabSnapshot, String> {
+    let label = window.label().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let browsers = app.state::<Browsers>();
+        let existing = browsers.get(&label)?;
+        let (start, mode, hidden) = {
+            let doc = existing.lock().map_err(|e| e.to_string())?;
+            (doc.path().to_owned(), doc.mode.clone(), doc.hidden)
+        };
+        let mut doc = Document::new(start, browsers.clipboard.clone());
+        doc.mode = mode;
+        doc.hidden = hidden;
+        if let Some(path) = path {
+            doc.navigate(path.into())?;
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut document = doc.snapshot();
+        document.tab_id = id.clone();
+        let mut registry = browsers.documents.lock().map_err(|e| e.to_string())?;
+        let browser = registry.get_mut(&label).ok_or("missing")?;
+        browser
+            .documents
+            .insert(id.clone(), Arc::new(Mutex::new(doc)));
+        Ok(TabSnapshot { id, document })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn activate_file_tab(
+    app: AppHandle,
+    window: WebviewWindow,
+    id: String,
+) -> Result<Snapshot, String> {
+    let label = window.label().to_owned();
+    let browsers = app.state::<Browsers>();
+    let (previous, current) = {
+        let mut registry = browsers.documents.lock().map_err(|e| e.to_string())?;
+        let browser = registry.get_mut(&label).ok_or("missing")?;
+        let current = browser.documents.get(&id).cloned().ok_or("missing")?;
+        let previous = if browser.active == id {
+            None
+        } else {
+            browser.documents.get(&browser.active).cloned()
+        };
+        browser.active.clone_from(&id);
+        (previous, current)
+    };
+    if let Some(previous) = previous {
+        let mut doc = previous.lock().map_err(|e| e.to_string())?;
+        doc.watcher = None;
+        doc.viewer_lease = None;
+        doc.image_pinch_region = None;
+        if doc.inspector == "floating" {
+            doc.inspector = "docked";
+        }
+    }
+    if app
+        .get_webview_window(&format!("inspector-{label}"))
+        .is_some()
+    {
+        current.lock().map_err(|e| e.to_string())?.inspector = "floating";
+    }
+    let document = match super::run(
+        app.clone(),
+        label.clone(),
+        Some(id.clone()),
+        None,
+        None,
+        None,
+    )
+    .await
+    {
+        Ok(document) => document,
+        Err(_) => {
+            let mut document = current.lock().map_err(|e| e.to_string())?.snapshot();
+            document.tab_id = id;
+            document
+        }
+    };
+    emit(&app, &label, &document)?;
+    Ok(document)
+}
+
+#[tauri::command]
+pub fn close_file_tab(app: AppHandle, window: WebviewWindow, id: String) -> Result<(), String> {
+    let browsers = app.state::<Browsers>();
+    let mut registry = browsers.documents.lock().map_err(|e| e.to_string())?;
+    let browser = registry.get_mut(window.label()).ok_or("missing")?;
+    if browser.active == id {
+        return Err("unsupported".into());
+    }
+    browser.documents.remove(&id).ok_or("missing")?;
     Ok(())
 }
 

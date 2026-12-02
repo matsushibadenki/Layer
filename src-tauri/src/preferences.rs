@@ -1,4 +1,5 @@
 use crate::windows::build_with_custom_header;
+use std::sync::Mutex;
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder,
@@ -7,23 +8,56 @@ use tauri::{
 const LABEL: &str = "preferences";
 const MINIMUM: LogicalSize<u32> = LogicalSize::new(320, 210);
 
+#[derive(Default)]
+pub struct BrowserOrigin(Mutex<Option<String>>);
+
+fn is_browser(label: &str) -> bool {
+    label == "main" || label.starts_with("files-")
+}
+
+pub(crate) fn browser_origin(app: &AppHandle, window: &WebviewWindow) -> String {
+    if is_browser(window.label()) {
+        return window.label().to_owned();
+    }
+    app.state::<BrowserOrigin>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|origin| origin.clone())
+        .filter(|label| app.get_webview_window(label).is_some())
+        .unwrap_or_else(|| "main".into())
+}
+
 #[tauri::command]
 pub async fn open_preferences(
     app: AppHandle,
+    window: WebviewWindow,
+    state: tauri::State<'_, BrowserOrigin>,
     language: String,
     section: Option<String>,
     bookmark_id: Option<String>,
+    bookmark_edit: Option<bool>,
+    session_id: Option<String>,
 ) -> Result<(), String> {
+    if is_browser(window.label()) {
+        *state.0.lock().map_err(|_| "missing")? = Some(window.label().to_owned());
+    }
     let section = section
         .as_deref()
         .filter(|s| ["theme", "language", "ai", "server", "launcher"].contains(s));
-    let bookmark = bookmark_id
+    let bookmark = bookmark_id.as_deref().filter(|value| {
+        !value.is_empty()
+            && value.encode_utf16().count() <= 4096
+            && !value.chars().any(char::is_control)
+    });
+    let edit = bookmark_edit.unwrap_or(false);
+    let session = session_id
         .as_deref()
-        .filter(|value| uuid::Uuid::parse_str(value).is_ok());
+        .filter(|id| uuid::Uuid::parse_str(id).is_ok());
     if let Some(window) = app.get_webview_window(LABEL) {
-        if let Some(bookmark) = bookmark {
+        if bookmark.is_some() || edit || section == Some("server") && session.is_some() {
             window
-                .emit("preferences-bookmark", bookmark)
+                .emit("preferences-bookmark", (bookmark, edit, session))
                 .map_err(|error| error.to_string())?;
         } else if let Some(section) = section {
             window
@@ -44,9 +78,15 @@ pub async fn open_preferences(
             LABEL,
             WebviewUrl::App(
                 format!(
-                    "index.html?panel=preferences&section={}{}",
+                    "index.html?panel=preferences&section={}&bookmarkEdit={edit}{}{}",
                     section.unwrap_or("theme"),
-                    bookmark.map_or_else(String::new, |value| format!("&bookmark={value}"))
+                    session.map_or_else(String::new, |id| format!("&session={id}")),
+                    bookmark.map_or_else(String::new, |value| {
+                        let query: String = url::form_urlencoded::Serializer::new(String::new())
+                            .append_pair("bookmark", value)
+                            .finish();
+                        format!("&{query}")
+                    })
                 )
                 .into(),
             ),

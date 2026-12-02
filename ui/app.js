@@ -1,13 +1,16 @@
 import { applyTypography, sizes, families, fontStatus, fontWeights, effectiveWeight } from './typography.js';
 import { toolbarEditor } from './toolbar.js';
 import { installFileDrag } from './file-drag.js';
-import { showContextMenu } from './context-menu.js';
+import { installSidebarOrder } from './sidebar-order.js';
+import { closeContextMenu, showContextMenu } from './context-menu.js';
 import { layoutControls, listFields, sizeControls } from './layout.js';
 import { createLauncher } from './launcher.js';
 import { labels } from './labels.js';
 import { icon, folderIcon, colorLabels } from './icons.js';
+import { fileArtwork } from './file-artwork.js';
 import { aiPanel } from './ai.js';
-import { remoteBrowser } from './remote.js';
+import { remotePreferences } from './remote.js';
+import { remoteWorkspace } from './remote-workspace.js';
 import { remoteLibrary } from './remote-library.js';
 import { windowBar } from './window-bar.js';
 import { viewerGlyphs, viewerListing, loadViewerMedia, updateViewerListing } from './viewer.js';
@@ -18,7 +21,8 @@ const params = new URLSearchParams(location.search);
 const isPreferences = params.get('panel') === 'preferences';
 const isAiWindow = params.get('panel') === 'ai';
 const sectionIds = ['theme', 'language', 'ai', 'server', 'launcher'];
-let pendingBookmark = params.get('bookmark');
+let pendingBookmark = params.has('bookmark') || params.has('session') || params.get('bookmarkEdit') === 'true'
+  ? { id: params.get('bookmark'), edit: params.get('bookmarkEdit') === 'true', sessionId: params.get('session') } : undefined;
 let preferenceSection = sectionIds.includes(params.get('section')) ? params.get('section') : 'theme';
 const floating = params.get('panel') === 'inspector';
 const demo = params.has('demo') && !window.__TAURI__;
@@ -34,13 +38,20 @@ const html = document.documentElement;
 let preferences = { theme: 'system', language: 'system', font: 'system', fontSize: '13', fontWeight: '400', alternatingRows: false };
 let sidebarOpen = false;
 let serverBookmarks = [];
+let sidebarOrder = {};
+let bookmarkFileBusy = false;
+let remoteInfoVisible = true;
 let desktopSidebar = true;
+let tabBarVisible = true;
 let pathDraft = null;
 let menuOpen = false;
 let sort = { field: 'name', asc: true };
 let query = '';
 let documentState;
+const doubleClickDelay = 480;
 let lastPointer;
+let entryRenameTimer;
+let entryRename;
 let selectionAnchor;
 let selectedPaths = new Set();
 let pasting = false;
@@ -80,40 +91,58 @@ const escape = (value) => String(value ?? '').replace(/[&<>"']/g, (letter) => ({
 const attr = value => escape(value).replace(/\r/g, '&#13;');
 const label = (key) => escape(t(key));
 const action = (name, value) => 'data-action="' + attr(name) + '"' + (value === undefined ? '' : ' data-value="' + attr(value) + '"');
-function button(text, glyph = text, { name = text, value, pressed, disabled = false } = {}) {
+function button(text, glyph = text, { name = text, value, pressed, controls, disabled = false } = {}) {
   return '<button class="tool" type="button" ' + action(name, value) +
     ' title="' + label(text) + '" aria-label="' + label(text) + '"' +
     (pressed === undefined ? '' : ' aria-pressed="' + pressed + '"') +
+    (controls ? ' aria-controls="' + attr(controls) + '"' : '') +
     (disabled ? ' disabled' : '') + '>' + icon(glyph) + '</button>';
 }
 function date(value) {
   if (value == null) return '—';
   return new Intl.DateTimeFormat(locale(), { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value * 1000));
 }
+const sizeFormatters = new Map();
 function size(value) {
   if (value == null) return '—';
   const unit = value >= 1e9 ? 'gigabyte' : value >= 1e6 ? 'megabyte' : value >= 1e3 ? 'kilobyte' : 'byte';
   const divisor = { gigabyte: 1e9, megabyte: 1e6, kilobyte: 1e3, byte: 1 }[unit];
-  return new Intl.NumberFormat(locale(), { style: 'unit', unit, unitDisplay: 'short', maximumFractionDigits: 1 }).format(value / divisor);
+  const language = locale();
+  const key = language + ':' + unit;
+  if (!sizeFormatters.has(key)) {
+    sizeFormatters.set(key, new Intl.NumberFormat(language, { style: 'unit', unit, unitDisplay: 'short', maximumFractionDigits: 1 }));
+  }
+  return sizeFormatters.get(key).format(value / divisor);
+}
+function displayMode() { return remoteFiles.active ? remoteFiles.mode : documentState.mode; }
+function currentEntries() { return remoteFiles.active ? remoteFiles.entries : documentState.entries; }
+function currentPath() { return remoteFiles.active ? remoteFiles.location.path : documentState.path; }
+function currentCrumbs() {
+  return remoteFiles.active ? remoteFiles.crumbs() : documentState.crumbs.map(([path, name]) => [path, hierarchyName(path, name)]);
+}
+function currentTitle() {
+  return remoteFiles.active ? remoteFiles.crumbs().at(-1)[1] : folderTitle(documentState.path);
 }
 function visible(entries, search = '') {
   const needle = search.trim().toLocaleLowerCase(locale());
   const collator = new Intl.Collator(locale(), { numeric: true, sensitivity: 'base' });
-  return entries.filter(item => (documentState.hidden || !item.hidden) && item.name.toLocaleLowerCase(locale()).includes(needle))
+  const mode = displayMode();
+  return entries.filter(item => (remoteFiles.active || documentState.hidden || !item.hidden) && item.name.toLocaleLowerCase(locale()).includes(needle))
     .sort((a, b) => {
       const folders = Number(b.kind === 'folder') - Number(a.kind === 'folder');
-      if (folders && documentState.mode !== 'list') return folders;
+      if (folders && mode !== 'list') return folders;
       const value = item => sort.field === 'permissions'
         ? item.permissions?.bits ?? (item.permissions ? Number(item.permissions.readonly) : null)
         : item[sort.field];
-      if (sort.field !== 'name' && documentState.mode === 'list') {
+      if (sort.field !== 'name' && mode === 'list') {
         const missing = Number(value(a) == null) - Number(value(b) == null);
         if (missing) return missing;
       }
       const sortText = entry => sort.field === 'kind' ? t(entry.kind) :
         sort.field === 'color_label' ? t('label_' + (entry.color_label || 'none')) : entry.name;
       const comparison = ['name', 'kind', 'color_label'].includes(sort.field) ? collator.compare(sortText(a), sortText(b)) :
-        (value(a) ?? -1) - (value(b) ?? -1);
+        sort.field === 'permissions' && remoteFiles.active ? collator.compare(a.permissions || '', b.permissions || '') :
+          (value(a) ?? -1) - (value(b) ?? -1);
       return (sort.asc ? 1 : -1) * (comparison || collator.compare(a.name, b.name));
     });
 }
@@ -121,48 +150,73 @@ function placeTitle(path, fallback) {
   const place = documentState.places.find(item => item.path === path);
   return place ? labels[locale()][place.label] ?? fallback : fallback;
 }
-function folderTitle(path) {
-  return placeTitle(path, documentState.crumbs.find(([crumb]) => crumb === path)?.[1] ?? documentState.columns.find(column => column.path === path)?.name ?? path);
+function hierarchyName(path, name) {
+  if (path === documentState.crumbs[0]?.[0]) {
+    return documentState.root_volume_name || (path === '/' ? placeTitle(path, name) : name);
+  }
+  return placeTitle(path, name);
 }
+function folderTitle(path) {
+  const name = documentState.crumbs.find(([crumb]) => crumb === path)?.[1] ??
+    documentState.columns.find(column => column.path === path)?.name ?? path;
+  return hierarchyName(path, name);
+}
+const mediaIcons = {
+  local: ['root', 'localMedia'],
+  network: ['network', 'networkMedia'],
+  removable: ['removableDrive', 'removableMedia'],
+  unknown: ['root', 'storageMedia']
+};
 function directoryHeading() {
-  const media = {
-    local: ['root', 'localMedia'],
-    network: ['network', 'networkMedia'],
-    removable: ['removableDrive', 'removableMedia']
-  };
-  const [glyph, description] = media[documentState.media] ?? ['root', 'storageMedia'];
+  const [glyph, description] = remoteFiles.active ? mediaIcons.network : mediaIcons[documentState.media] ?? mediaIcons.unknown;
   const caption = label(description);
   return '<div class="folder-title"><span class="folder-media" role="img" aria-label="' + caption + '" title="' +
-    caption + '">' + icon(glyph) + '</span><h1 title="' + attr(documentState.path) + '">' +
-    escape(folderTitle(documentState.path)) + '</h1></div>';
+    caption + '">' + icon(glyph) + '</span><h1><button type="button" class="path-title" data-path-menu="heading"' +
+    ' aria-haspopup="menu" aria-expanded="false" title="' + attr(currentPath()) + '">' +
+    escape(currentTitle()) + '</button></h1></div>';
 }
-function placeButton(place) {
-  return '<button class="place" ' + action('navigate', place.path) + (place.path === documentState.path ? ' aria-current="location"' : '') +
+function orderAttributes(group, id) {
+  return tauri ? ' data-order-group="' + group + '" data-order-id="' + attr(id) + '"' : '';
+}
+function orderedPlaces(group, items) {
+  const order = new Map((sidebarOrder[group] || []).map((id, index) => [id, index]));
+  return items.sort((a, b) => (order.get(a.label) ?? Infinity) - (order.get(b.label) ?? Infinity));
+}
+function placeButton(place, group) {
+  return '<button class="place"' + orderAttributes(group, place.label) + ' ' + action('navigate', place.path) + (!remoteFiles.active && place.path === documentState.path ? ' aria-current="location"' : '') +
     ' title="' + attr(place.path) + '">' + icon(({ documents: 'file', workspace: 'folder' })[place.label] || place.label) + '<span>' + escape(placeTitle(place.path, folderTitle(place.path))) + '</span></button>';
 }
 function side() {
   const places = documentState.places;
   return '<aside class="sidebar" data-desktop="' + desktopSidebar + '" data-open="' + sidebarOpen + '">' +
     '<nav aria-label="' + label('favorites') + '"><div class="group-title">' + label('favorites') + '</div>' +
-    places.filter(p => !['root', 'workspace'].includes(p.label)).map(placeButton).join('') +
+    orderedPlaces('favorites', places.filter(p => !['root', 'workspace'].includes(p.label))).map(place => placeButton(place, 'favorites')).join('') +
     '<div class="group-title">' + label('locations') + '</div>' +
-    places.filter(p => ['root', 'workspace'].includes(p.label)).map(placeButton).join('') +
-    (tauri ? '<div class="group-title">' + label('remoteBookmarks') + '</div>' +
-      serverBookmarks.map(bookmark => '<button class="place" ' + action('serverBookmark', bookmark.id) + ' title="' +
-        attr(bookmark.name) + '">' + icon('network') + '<span>' + escape(bookmark.name) + '</span></button>').join('') +
-      '<button class="place" ' + action('remote') + '>' + icon('network') + '<span>' + label('server') + '</span></button>' +
+    orderedPlaces('locations', places.filter(p => ['root', 'workspace'].includes(p.label))).map(place => placeButton(place, 'locations')).join('') +
+    (tauri ? '<div class="group-title bookmark-heading"><span title="' + label('remoteBookmarks') + '">' + label('remoteBookmarks') +
+      '</span><div class="bookmark-tools">' +
+      button('remoteBookmarkImport', 'fileImport', { disabled: bookmarkFileBusy }) +
+      button('remoteBookmarkExport', 'fileExport', { disabled: bookmarkFileBusy || !serverBookmarks.length }) + '</div></div>' +
+      serverBookmarks.map(bookmark => '<button class="place"' + orderAttributes('server', bookmark.id) +
+        ' ' + action('serverBookmark', bookmark.id) + ' title="' + attr(bookmark.name) + '">' +
+        icon('network') + '<span>' + escape(bookmark.name) + '</span></button>').join('') +
+      '<button class="place" ' + action('remoteBookmarkRegister') + ' title="' + label('remoteBookmarkRegister') + '">' +
+        icon('plus') + '<span>' + label('remoteBookmarkRegister') + '</span></button>' +
+      '<button class="place" ' + action('remote') + (remoteFiles.active ? ' aria-current="location"' : '') + '>' +
+        icon('network') + '<span>' + (remoteFiles.active ? escape(remoteFiles.location.server) : label('server')) + '</span></button>' +
       '<button class="place" ' + action('transferQueue') + '>' + icon('transferQueue') + '<span>' + label('remoteQueue') + '</span></button>' : '') +
     '</nav>' + layout.separator('sidebar', label('sidebarWidth')) + '</aside>';
 }
 function crumbs() {
   if (pathDraft !== null) return '<nav class="crumbs" aria-label="' + label('location') + '"><form class="address-line"><input id="path-input" aria-label="' + label('editPath') + '" value="' + attr(pathDraft) + '" autocomplete="off" autocapitalize="off" spellcheck="false"></form></nav>';
-  return '<nav class="crumbs" aria-label="' + label('location') + '">' + documentState.crumbs.map(([path, name], index, paths) =>
-    index === paths.length - 1 ? '<button class="crumb-current" ' + action('editPath') + ' aria-current="location" title="' + label('editPath') + '">' + escape(placeTitle(path, name)) + '</button>' :
-      '<button ' + action('navigate', path) + ' title="' + attr(path) + '">' + escape(placeTitle(path, name)) + '</button>' + icon('chevron')
+  const crumbs = remoteFiles.active ? remoteFiles.crumbs() : documentState.crumbs.map(([path, name]) => [path, placeTitle(path, name)]);
+  return '<nav class="crumbs" aria-label="' + label('location') + '">' + crumbs.map(([path, name], index, paths) =>
+    index === paths.length - 1 ? '<button class="crumb-current" ' + action('editPath') + ' aria-current="location" title="' + label('editPath') + '">' + escape(name) + '</button>' :
+      '<button ' + action(remoteFiles.active ? 'remoteBrowse' : 'navigate', path) + ' title="' + attr(path) + '">' + escape(name) + '</button>' + icon('chevron')
   ).join('') + '</nav>';
 }
 function editPath() {
-  pathDraft = documentState.path;
+  pathDraft = currentPath();
   app.querySelector('.crumbs').outerHTML = crumbs();
   const field = app.querySelector('#path-input');
   field.focus();
@@ -186,8 +240,8 @@ function fontFeedback() {
 }
 document.addEventListener('font-status', fontFeedback);
 window.addEventListener('languagechange', () => { if (preferences.language === 'system') { applyPreferences(); render(); } });
-function desktopBar(title, actions) {
-  return windowBar({ title, closeLabel: label('closeWindow'), actions, draggable: Boolean(tauri) });
+function desktopBar(title, actions, directoryPath) {
+  return windowBar({ title, closeLabel: label('closeWindow'), actions, directoryPath, draggable: Boolean(tauri) });
 }
 function preferencesView() {
   const sections = [['theme', 'appearance'], ['language', 'language'], ['ai', 'ai'], ['server', 'network'], ['launcher', 'rail']];
@@ -212,9 +266,12 @@ function preferencesView() {
       (preferences.alternatingRows === true ? ' checked' : '') + '><span>' + label('alternatingRows') + '</span></label>' : '') +
     '</fieldset>' + (preferenceSection === 'theme' ? typographySettings() : '')) + '</main></div>';
 }
-async function openPreferences(section = null, bookmarkId = null) {
+async function openPreferences(section = null, bookmarkId = null, bookmarkEdit = false) {
   if (tauri) {
-    try { await invoke('open_preferences', { language: locale(), section, bookmarkId }); } catch (error) { notify(error); }
+    try {
+      const sessionId = section === 'server' && remoteFiles.active ? remoteFiles.location.session_id : null;
+      await invoke('open_preferences', { language: locale(), section, bookmarkId, bookmarkEdit, sessionId });
+    } catch (error) { notify(error); }
   } else if (demo) {
     window.open('?demo&panel=preferences&section=' + (section || 'theme'), 'layerPreferences', 'popup,width=620,height=420')?.focus();
   }
@@ -231,30 +288,255 @@ function fileMenu() {
     '<button class="settings-action" ' + action('go') + '>' + label('go') + '</button>' +
     ['newWindow', 'customToolbar'].map(key => '<button class="settings-action" ' + action(key) + '>' + label(key) + '</button>').join('') + '</section>' : '') + '</div>';
 }
-function panelRoot(id) {
-  const modal = document.getElementById(id);
-  if (!isPreferences) return modal;
-  const section = document.createElement('section');
-  section.id = id;
-  modal.remove();
-  return section;
-}
 const aiRoot = document.createElement('section');
 aiRoot.id = 'ai-panel';
-const serverRoot = panelRoot('remote-dialog');
+const serverRoot = document.createElement('section');
+serverRoot.id = 'remote-dialog';
+const remoteSettings = isPreferences ? remotePreferences(invoke, locale, t, serverRoot) : null;
+function fileTab(id, document = null) {
+  const tab = { id, document, query: '', sort: {field: 'name', asc: true}, remoteInfo: true };
+  tab.remote = remoteWorkspace(invoke, t, moved => {
+    if (tab !== activeTab) {
+      if (moved) { tab.query = ''; tab.scroll = null; }
+      return;
+    }
+    if (moved) {
+      pathDraft = null;
+      query = '';
+      lastPointer = null;
+      menuOpen = false;
+      sidebarOpen = false;
+      closeContextMenu();
+    }
+    if (documentState) render(false, !moved);
+  }, notify);
+  return tab;
+}
+let activeTab = fileTab('0');
+let tabs = [activeTab];
+let remoteFiles = activeTab.remote;
+
+function tabCaption(tab) {
+  if (tab.remote.active) return tab.remote.crumbs().at(-1)[1];
+  const state = tab.document;
+  if (!state) return 'Layer';
+  const [path, name] = state.crumbs.at(-1) ?? [state.path, state.path];
+  const place = state.places.find(place => place.path === path);
+  return path === state.crumbs[0]?.[0] && state.root_volume_name ||
+    (place ? labels[locale()][place.label] ?? name : name);
+}
+function tabBar() {
+  if (!tauri) return '';
+  const contents = tabs.map(tab => {
+    const caption = tabCaption(tab);
+    const current = tab === activeTab;
+    const hint = tab.remote.active ? tab.remote.location.server + ' · ' + tab.remote.location.path : tab.document?.path ?? caption;
+    const server = tab.remote.active && tab.remote.location.path !== '/' ? tab.remote.location.server : '';
+    return '<div class="file-tab" role="presentation" data-current="' + current + '">' +
+      '<button type="button" class="file-tab-select" role="tab" aria-controls="file-tab-panel" aria-selected="' + current +
+      '" tabindex="' + (current ? '0' : '-1') + '" ' + action('selectTab', tab.id) + ' title="' + attr(hint) + '">' +
+      icon(tab.remote.active ? 'network' : 'folder') + '<span class="file-tab-caption"><span dir="auto">' + escape(caption) +
+      '</span>' + (server ? '<small dir="auto">' + escape(server) + '</small>' : '') + '</span></button>' +
+      (tabs.length > 1 ? '<button type="button" class="file-tab-close" ' + action('closeTab', tab.id) +
+        ' title="' + label('closeTab') + '" aria-label="' + attr(t('closeTab') + ' · ' + caption) + '">' + icon('close') + '</button>' : '') +
+      '</div>';
+  }).join('');
+  return '<div id="file-tabs" class="file-tabs"' + (tabBarVisible ? '' : ' hidden') + '>' +
+    '<div class="file-tab-strip" role="tablist" aria-label="' + label('fileTabs') + '">' + contents + '</div>' +
+    button('newTab', 'plus') + '</div>';
+}
+function queueTab(operation) {
+  const queued = actionQueue.then(operation).catch(error => { notify(error); return false; });
+  actionQueue = queued;
+  return queued;
+}
+function revealActiveTab({ focus = true } = {}) {
+  if (!tabBarVisible) return;
+  const strip = app.querySelector('.file-tab-strip');
+  const selected = strip?.querySelector('.file-tab-select[aria-selected=true]');
+  if (!selected) return;
+  if (strip.scrollWidth > strip.clientWidth) {
+    const tab = selected.closest('.file-tab').getBoundingClientRect();
+    const viewport = strip.getBoundingClientRect();
+    if (tab.left < viewport.left) strip.scrollLeft += Math.floor(tab.left - viewport.left);
+    else if (tab.right > viewport.right) strip.scrollLeft += Math.ceil(tab.right - viewport.right);
+  }
+  if (focus) selected.focus({ preventScroll: true });
+}
+function toggleTabBar() {
+  return queueTab(async () => {
+    tabBarVisible = await invoke('file_tab_bar_visibility', { toggle: true });
+    app.querySelector('#file-tabs').hidden = !tabBarVisible;
+    app.querySelector('[data-action=toggleTabs]')?.setAttribute('aria-pressed', String(tabBarVisible));
+    if (tabBarVisible) revealActiveTab({ focus: false });
+  });
+}
+async function activateTab(tab) {
+  if (tab === activeTab) { revealActiveTab(); return; }
+  const previous = activeTab;
+  const snapshot = await invoke('activate_file_tab', { id: tab.id });
+  Object.assign(previous, { document: documentState, query, sort, scroll: listingScroll(app.querySelector('.entries')),
+    anchor: selectionAnchor, remoteInfo: remoteInfoVisible });
+  if (entryRename) closeEntryRename();
+  clearTimeout(entryRenameTimer);
+  closeContextMenu();
+  activeTab = tab;
+  remoteFiles = tab.remote;
+  documentState = tab.document = snapshot;
+  query = tab.query;
+  sort = tab.sort;
+  selectionAnchor = tab.anchor;
+  remoteInfoVisible = tab.remoteInfo;
+  pathDraft = null;
+  lastPointer = null;
+  menuOpen = false;
+  sidebarOpen = false;
+  render(false, false, false);
+  restoreListingScroll(app.querySelector('.entries'), tab.scroll);
+  revealActiveTab();
+  if (tab.remoteDirty) {
+    tab.remoteDirty = false;
+    tab.remote.refresh();
+  }
+}
+async function addFileTab({ path, listing, mode } = {}) {
+  const result = await invoke('new_file_tab', { path });
+  const tab = fileTab(result.id, result.document);
+  if (listing) tab.remote.enter(listing, mode);
+  tabs.push(tab);
+  await activateTab(tab);
+}
+function newTab(options = {}) {
+  return queueTab(() => addFileTab(options));
+}
+function selectTab(id) {
+  return queueTab(async () => {
+    const tab = tabs.find(item => item.id === id);
+    if (tab) await activateTab(tab);
+  });
+}
+async function removeTab(tab) {
+  await invoke('close_file_tab', { id: tab.id });
+  tab.remote.clear();
+  tabs = tabs.filter(item => item !== tab);
+}
+function closeTab(id) {
+  return queueTab(async () => {
+    if (tabs.length < 2) return;
+    const index = tabs.findIndex(tab => tab.id === id);
+    if (index < 0) return;
+    const tab = tabs[index];
+    if (tab === activeTab) await activateTab(tabs[index + 1] ?? tabs[index - 1]);
+    await removeTab(tab);
+    render();
+    revealActiveTab();
+  });
+}
+function duplicateTab() {
+  return newTab({ listing: remoteFiles.location, mode: displayMode() });
+}
+function openRemoteFolderTab(item) {
+  const path = remoteFiles.folderPath(item);
+  const sessionId = remoteFiles.location.session_id;
+  const mode = remoteFiles.mode;
+  if (path) queueTab(async () => {
+    const listing = await invoke('browse_remote', { path, sessionId });
+    await addFileTab({listing, mode});
+  });
+}
+function sessionEnded(sessionId) {
+  return queueTab(async () => {
+    const closed = tabs.filter(tab => tab.remote.location?.session_id === sessionId);
+    if (!closed.length) return;
+    const next = tabs.find(tab => !closed.includes(tab));
+    if (closed.includes(activeTab)) {
+      if (next) await activateTab(next);
+      else {
+        activeTab.remote.clear();
+        query = '';
+        pathDraft = null;
+        selectionAnchor = undefined;
+        menuOpen = false;
+        closeContextMenu();
+      }
+    }
+    for (const tab of closed) {
+      if (tab !== activeTab) await removeTab(tab);
+    }
+    render(false, false);
+    revealActiveTab();
+  });
+}
 const remotePanels = remoteLibrary(invoke, t, notify);
 async function reloadServerBookmarks() {
   serverBookmarks = await invoke('remote_bookmarks');
   if (documentState) render();
 }
+async function bookmarkFile(importing) {
+  if (bookmarkFileBusy) return;
+  const controls = () => app.querySelectorAll('.bookmark-tools button');
+  bookmarkFileBusy = true;
+  for (const button of controls()) button.disabled = true;
+  try {
+    const result = await invoke(importing ? 'remote_bookmark_import' : 'remote_bookmark_export');
+    if (importing && typeof result === 'number') {
+      notify(t('remoteBookmarksImported').replace('{n}', new Intl.NumberFormat(locale()).format(result)));
+    } else if (result) notify('remoteBookmarksExported');
+  } finally {
+    bookmarkFileBusy = false;
+    for (const button of controls()) button.disabled = button.dataset.action === 'remoteBookmarkExport' && !serverBookmarks.length;
+  }
+}
+async function showServer() {
+  if (remoteFiles.active) return;
+  const listing = tauri ? await invoke('remote_status') : null;
+  if (listing) revealServer(listing);
+  else await openPreferences('server');
+}
+function revealServer(listing) {
+  return queueTab(async () => {
+    const tab = tabs.find(tab => tab.remote.location?.session_id === listing.session_id && tab.remote.location.path === listing.path);
+    if (tab) await activateTab(tab);
+    else await addFileTab({ listing, mode: documentState ? displayMode() : 'list' });
+  });
+}
 async function openServerBookmark(id) {
-  if (await invoke('remote_use_bookmark', { id })) await showRemote();
+  const listing = await invoke('remote_use_bookmark', { id });
+  if (listing) await revealServer(listing);
   else await openPreferences('server', id);
 }
-const showRemote = remoteBrowser(demo ? async command => {
-  if (command === 'remote_status') return null;
-  throw 'unsupported';
-} : invoke, locale, t, serverRoot, isPreferences, () => openPreferences('server'), remotePanels.open);
+function openLocal(path) {
+  if (!remoteFiles.active) return send('navigate', path);
+  return queueTab(async () => {
+    const tab = tabs.find(tab => !tab.remote.active && tab.document?.path === path);
+    if (tab) await activateTab(tab);
+    else await addFileTab({path});
+  });
+}
+function stepLocation(forward) {
+  if (remoteFiles.active) remoteFiles.step(forward);
+  else send(forward ? 'forward' : 'back');
+}
+async function browseServer(path) {
+  const wasEditing = pathDraft !== null;
+  try {
+    if (await remoteFiles.browse(path) && wasEditing) {
+      message.hidden = true;
+      if (pathDraft !== null) {
+        pathDraft = null;
+        app.querySelector('.crumbs').outerHTML = crumbs();
+      }
+      app.querySelector('.crumb-current')?.focus({ preventScroll: true });
+    }
+  } catch (error) {
+    if (pathDraft !== null) {
+      const field = app.querySelector('#path-input');
+      field?.setAttribute('aria-invalid', 'true');
+      field?.focus();
+    }
+    notify(error);
+  }
+}
 const showAi = aiPanel(demo ? async command => {
   if (command === 'ai_status') return {};
   throw 'aiNetwork';
@@ -274,22 +556,32 @@ function openAiWindow() {
   else invoke('open_ai_window').catch(notify);
 }
 const layout = layoutControls(app, invoke, demo, notify);
-const launcher = createLauncher({ invoke, demo, label, attr, render, navigate: path => send('navigate', path) });
+const launcher = createLauncher({ invoke, demo, label, attr, render, navigate: openLocal });
 const barEditor = toolbarEditor({ invoke, demo, label, render, notify });
 function toolbar() {
   const controls = {
     launcher: button('launcher', 'rail', { name: 'toggleRail', pressed: launcher.visible() }),
     favorites: button('favorites', 'sidebar', { name: 'sidebar', pressed: matchMedia('(min-width:761px)').matches ? desktopSidebar : sidebarOpen }),
-    back: button('back', 'back', { disabled: !documentState.back }),
-    forward: button('forward', 'forward', { disabled: !documentState.forward }),
-    inspector: button('inspector', 'inspector', { pressed: documentState.inspector !== 'closed' }),
-    server: button('server', 'network', { name: 'remote' }), ai: button('ai'), settings: button('settings'), newWindow: button('newWindow'),
+    back: button('back', 'back', { disabled: !(remoteFiles.active ? remoteFiles.canBack : documentState.back) }),
+    forward: button('forward', 'forward', { disabled: !(remoteFiles.active ? remoteFiles.canForward : documentState.forward) }),
+    inspector: button('inspector', 'inspector', { pressed: remoteFiles.active ? remoteInfoVisible : documentState.inspector !== 'closed' }),
+    server: button('server', 'network', { name: remoteFiles.active ? 'remoteServerSettings' : 'remote' }), ai: button('ai'), settings: button('settings'), newWindow: button('newWindow'),
+    toggleTabs: button('toggleTabs', 'toggleTabs', { pressed: tabBarVisible, controls: 'file-tabs' }),
     flex: '<span class="toolbar-flex"></span>', space: '<span class="toolbar-space"></span>',
     search: '<label class="search">' + icon('search') + '<input id="search" type="search" spellcheck="false" autocomplete="off" aria-label="' +
       label('search') + '" placeholder="' + label('search') + '" value="' + attr(query) + '"></label>'
   };
-  for (const mode of ['grid','list','columns','viewer','viewerGrid']) controls[mode] = button(mode, mode, { name: 'mode', value: mode, pressed: documentState.mode === mode });
-  return '<header class="toolbar"' + (tauri ? ' data-tauri-drag-region="deep"' : '') + '>' + barEditor.keys().map(key => controls[key]).join('') + '</header>';
+  for (const mode of ['grid','list','columns','viewer','viewerGrid']) {
+    controls[mode] = button(mode, mode, { name: 'mode', value: mode, pressed: displayMode() === mode,
+      disabled: remoteFiles.active && !['grid', 'list'].includes(mode) });
+  }
+  const keys = barEditor.keys();
+  const tools = keys.map(key => controls[key]);
+  const newWindow = keys.indexOf('newWindow');
+  if (newWindow >= 0 && keys[newWindow + 1] === 'toggleTabs') {
+    tools.splice(newWindow, 2, '<span class="toolbar-window-tools">' + tools[newWindow] + tools[newWindow + 1] + '</span>');
+  }
+  return '<header class="toolbar"' + (tauri ? ' data-tauri-drag-region="deep"' : '') + '>' + tools.join('') + '</header>';
 }
 function openFileWindow() {
   if (demo) window.open('?demo&folder=' + encodeURIComponent(documentState.path), '_blank');
@@ -318,6 +610,23 @@ function previewItem(item) {
   document.body.append(preview);
   preview.showModal();
 }
+function openPathMenu(event) {
+  const anchor = event.target.closest('[data-path-menu]');
+  if (!anchor) return false;
+  const remote = remoteFiles.active;
+  const origin = currentPath();
+  const items = currentCrumbs().map(([path, name], index) => {
+    const current = path === origin;
+    const glyph = index > 0 ? 'folder' : remote ? 'network' : path === '/' && !current ? 'root' :
+      (mediaIcons[documentState.media] ?? mediaIcons.unknown)[0];
+    return { title: name, glyph, current, run: () => {
+      if (current || remoteFiles.active !== remote || currentPath() !== origin) return;
+      return remote ? browseServer(path) : send('navigate', path);
+    } };
+  }).reverse();
+  showContextMenu(event, items, t('location'), anchor, notify);
+  return true;
+}
 function openContext(event) {
   lastPointer = null;
   const heading = event.target.closest('.list-head');
@@ -333,6 +642,21 @@ function openContext(event) {
   const row = event.target.closest('.entry[data-value]');
   if (!row) return false;
   const path = row.dataset.value;
+  if (row.dataset.action === 'remoteEntry') {
+    const item = remoteFiles.getEntry(path);
+    if (!item) return false;
+    remoteFiles.select(path);
+    syncSelection(visible(currentEntries(), query));
+    const choices = [
+      { title: t(item.kind === 'file' && remoteFiles.location.google_path ? 'googleOpen' : 'open'),
+        glyph: 'open', disabled: !remoteFiles.canOpen(item), run: () => remoteFiles.open(item) },
+      ...(remoteFiles.folderPath(item) ? [{ title: t('openInTab'), run: () => openRemoteFolderTab(item) }] : []),
+      { title: t(item.kind === 'folder' ? 'remoteDownloadFolder' : 'remoteDownload'),
+        glyph: 'downloads', disabled: !remoteFiles.canDownload(item), run: () => remoteFiles.download(item) }
+    ];
+    showContextMenu(event, choices, item.name, row, notify);
+    return true;
+  }
   const directory = row.closest('[data-folder]')?.dataset.folder ?? documentState.path;
   const entries = directory === documentState.path ? documentState.entries : documentState.columns.find(c => c.path === directory)?.entries;
   const item = entries?.find(entry => entry.path === path);
@@ -355,6 +679,7 @@ function openContext(event) {
   const setColor = color => send('setLabel', JSON.stringify({ paths, color }));
   const items = [
     choice('open', () => run('open', path), single && (!demo || item.kind === 'folder')),
+    ...(tauri && single && item.kind === 'folder' ? [choice('openInTab', () => newTab({path}))] : []),
     {title: t('openWith'), disabled: demo || !single || item.kind !== 'file', children: [
       choice('defaultApp', () => run('open', path)), choice('chooseApp', () => invoke('open_with', {path}))
     ]},
@@ -379,26 +704,46 @@ function openContext(event) {
   showContextMenu(event, items, count, row, notify);
   return true;
 }
+function sidebarRow(group, id) {
+  return [...app.querySelectorAll('.sidebar [data-order-group]')].find(row =>
+    row.dataset.orderGroup === group && row.dataset.orderId === id);
+}
+async function moveSidebarItem(group, source, target, after) {
+  if (group === 'server') await invoke('remote_bookmark_move', { source, target, after });
+  else await invoke('move_sidebar_place', { group, source, target, after });
+  sidebarRow(group, source)?.focus({ preventScroll: true });
+}
 function bookmarkContext(event) {
-  const button = event.target.closest('[data-action=serverBookmark]');
-  const bookmark = button && serverBookmarks.find(item => item.id === button.dataset.value);
-  if (!bookmark) return false;
-  showContextMenu(event, [
-    { title: t('rename'), run: () => remotePanels.editBookmark(bookmark) },
-    { title: t('remoteBookmarkRemove'), run: () => remotePanels.editBookmark(bookmark, true) }
-  ], bookmark.name, button, notify);
+  const button = event.target.closest('.sidebar [data-order-group]');
+  if (!button) return false;
+  const { orderGroup: group, orderId: id } = button.dataset;
+  const rows = [...app.querySelectorAll('.sidebar [data-order-group="' + group + '"]')];
+  const index = rows.indexOf(button);
+  const move = (after, neighbor) => ({
+    title: t(after ? 'sidebarMoveDown' : 'sidebarMoveUp'),
+    disabled: !neighbor, run: () => moveSidebarItem(group, id, neighbor.dataset.orderId, after)
+  });
+  const choices = [move(false, rows[index - 1]), move(true, rows[index + 1])];
+  const bookmark = group === 'server' && serverBookmarks.find(item => item.id === id);
+  if (bookmark) choices.unshift(
+    { title: t('remoteBookmarkEdit'), run: () => openPreferences('server', id, true) },
+    { title: t('remoteBookmarkRemove'), run: () => remotePanels.removeBookmark(bookmark) }, null
+  );
+  showContextMenu(event, choices, button.textContent, button, notify);
   return true;
 }
 app.addEventListener('contextmenu', event => {
-  if (!bookmarkContext(event) && !openContext(event) && event.target.closest('.toolbar')) { event.preventDefault(); barEditor.open(); }
+  if (!openPathMenu(event) && !bookmarkContext(event) && !openContext(event) && event.target.closest('.toolbar')) { event.preventDefault(); barEditor.open(); }
 });
 app.addEventListener('click', event => {
-  if (event.ctrlKey && event.button === 0 && (mac || event.target.closest('.list-head')) && (bookmarkContext(event) || openContext(event))) {
+  if (event.ctrlKey && event.button === 0 && (mac || event.target.closest('.list-head')) &&
+      (openPathMenu(event) || bookmarkContext(event) || openContext(event))) {
     event.stopImmediatePropagation();
   }
 }, true);
 app.addEventListener('keydown', event => {
-  if ((event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) && (bookmarkContext(event) || openContext(event))) event.stopPropagation();
+  if ((event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) &&
+      (openPathMenu(event) || bookmarkContext(event) || openContext(event))) event.stopPropagation();
 });
 function entryIcon(item, tile = false) {
   return item.kind === 'folder' ? folderIcon(item, tile) : icon(item.kind);
@@ -467,32 +812,49 @@ function editPermissions(item) {
   document.body.append(editor);
   editor.showModal();
 }
+function filenameSuffix(name) {
+  return name.match(/(?:\.tar\.(?:gz|bz2|xz|zst)|\.[a-z0-9]{1,5})$/i);
+}
 function row(item, view = 'list', behavior = 'select', current = false) {
-  const active = current || selectedPaths.has(item.path);
+  const active = behavior === 'remoteEntry' ? remoteFiles.selected?.path === item.path : current || selectedPaths.has(item.path);
+  const iconTile = view === 'tile';
   const viewerTile = view === 'viewer-tile';
+  const canRename = !demo && behavior === 'select' && ['tile', 'list', 'compact'].includes(view);
+  const renameClass = canRename ? ' entry-filename' : '';
   const glyph = viewerTile && viewerGlyphs[item.viewer_kind];
-  const artwork = glyph ? icon(glyph) : entryIcon(item, view === 'tile' || viewerTile);
-  const name = '<span class="item-name">' + (viewerTile ? viewerTileArtwork(item, artwork, attr) : artwork) + '<span>' +
-    (colorLabels.includes(item.color_label) ? '<i class="label-dot" data-color="' + item.color_label + '" aria-label="' + label('label_' + item.color_label) + '"></i>' : '') + escape(item.name) + '</span></span>';
+  const artwork = iconTile && item.kind === 'file' ? fileArtwork(item) : glyph ? icon(glyph) : entryIcon(item, iconTile || viewerTile);
+  const suffix = iconTile && item.kind === 'file' ? filenameSuffix(item.name) : null;
+  const filename = suffix?.index > 0 ? escape(item.name.slice(0, suffix.index)) +
+    '<wbr><span class="tile-suffix">' + escape(suffix[0]) + '</span>' : escape(item.name);
+  const caption = (colorLabels.includes(item.color_label) ? '<i class="label-dot" data-color="' + item.color_label +
+    '" aria-label="' + label('label_' + item.color_label) + '"></i>' : '') + filename;
+  const fileSize = iconTile && item.bytes != null ? size(item.bytes) : '';
+  const name = '<span class="item-name">' + (iconTile
+    ? '<span class="tile-art" aria-hidden="true">' + artwork + '</span><span class="tile-caption"><span class="tile-name' + renameClass + '"><span class="tile-label">' +
+      caption + '</span></span>' + (fileSize ? '<small class="tile-size">' + escape(fileSize) + '</small>' : '') + '</span>'
+    : (viewerTile ? viewerTileArtwork(item, artwork, attr) : artwork) + (canRename ? '<span class="entry-filename">' : '<span>') + caption + '</span>') + '</span>';
   const cells = view !== 'list' ? name : layout.fields().map(field => {
     if (field === 'name') return name;
-    const text = field === 'permissions' ? permissionsText(item.permissions) :
+    const text = field === 'permissions' ? (behavior === 'remoteEntry' ? item.permissions || '—' : permissionsText(item.permissions)) :
       field === 'modified' ? date(item.modified) : field === 'size' ? size(item.bytes) :
       field === 'kind' ? t(item.kind) : item.color_label ? t('label_' + item.color_label) : '—';
     return '<span class="' + field + '">' + escape(text) + '</span>';
   }).join('');
   return '<button class="entry ' + view + '" ' + action(behavior, item.path) + (behavior === 'select' && !demo ? ' draggable="true" data-entry-kind="' + attr(item.kind) + '"' : '') +
-    ' aria-pressed="' + active + '" aria-label="' + attr(item.name) + '" title="' + attr(item.name + (item.color_label ? ' · ' + t('label_' + item.color_label) : '')) + '">' + cells + '</button>';
+    ' aria-pressed="' + active + '" aria-label="' + attr(item.name) + '"' +
+    (fileSize ? ' aria-description="' + attr(t('size') + ' ' + fileSize) + '"' : '') + ' title="' + attr(item.name + (item.color_label ? ' · ' + t('label_' + item.color_label) : '')) + '">' + cells + '</button>';
 }
 function listing(items) {
-  if (documentState.mode === 'viewerGrid') {
+  const mode = displayMode();
+  const entryAction = remoteFiles.active ? 'remoteEntry' : 'select';
+  if (mode === 'viewerGrid') {
     return '<div class="entries viewer-grid" role="group" aria-label="' + label('viewerGrid') + '">' +
       (items.map(item => row(item, 'viewer-tile')).join('') || '<p class="empty">' + label('empty') + '</p>') + '</div>';
   }
-  if (documentState.mode === 'viewer') {
+  if (mode === 'viewer') {
     return viewerListing(items, documentState, { escape, attr, label, button, row, date, size });
   }
-  if (documentState.mode === 'columns') {
+  if (mode === 'columns') {
     const parent = documentState.columns.find(column => column.path !== documentState.selected?.path);
     const child = documentState.columns.find(column => column.path === documentState.selected?.path);
     const column = (path, content) => '<section class="column" data-folder="' + attr(path) + '"><h2 title="' + attr(path) + '">' + escape(folderTitle(path)) + '</h2><div class="column-body">' +
@@ -502,8 +864,8 @@ function listing(items) {
       column(documentState.path, items.map(item => row(item, 'compact')).join('')) +
       (child ? column(child.path, visible(child.entries).map(item => row(item, 'compact', item.kind === 'folder' ? 'navigate' : 'child')).join('')) : '') + '</div>';
   }
-  if (documentState.mode === 'grid') {
-    return '<div class="entries grid-items">' + (items.map(item => row(item, 'tile')).join('') || '<p class="empty">' + label('empty') + '</p>') + '</div>';
+  if (mode === 'grid') {
+    return '<div class="entries grid-items">' + (items.map(item => row(item, 'tile', entryAction)).join('') || '<p class="empty">' + label('empty') + '</p>') + '</div>';
   }
   const head = layout.fields().map(name => {
     const field = listKey(name);
@@ -515,25 +877,27 @@ function listing(items) {
   }).join('');
   return '<div class="entries list-entries"><div class="list-table"><div class="list-head" role="group" aria-label="' +
     label('list') + '">' + head + '</div><div class="list-body">' +
-    (items.map(item => row(item)).join('') || '<p class="empty">' + label('empty') + '</p>') + '</div></div></div>';
+    (items.map(item => row(item, 'list', entryAction)).join('') || '<p class="empty">' + label('empty') + '</p>') + '</div></div></div>';
 }
 function inspector() {
-  const item = documentState.selected;
-  const controls = (demo ? '' : button('float')) + button('close', 'close', { name: 'inspector' });
-  const fields = item ? [['kind', t(item.kind)], ['location', folderTitle(documentState.path)],
+  const remote = !floating && remoteFiles.active;
+  const item = remote ? remoteFiles.selected : documentState.selected;
+  const controls = (demo || remote ? '' : button('float')) + button('close', 'close', { name: 'inspector' });
+  const fields = item ? [['kind', t(item.kind)], ['location', currentTitle()],
     ['modified', date(item.modified)], ['size', size(item.bytes)]] : [];
   if (item?.color_label) fields.push(['colorLabel', t('label_' + item.color_label)]);
   return '<aside class="inspector">' + (floating ? '' : layout.separator('inspector', label('inspectorWidth'))) +
     '<div class="inspector-body">' + (floating ? '' : '<div class="panel-bar"><h2>' + label('inspector') + '</h2>' + controls + '</div>') +
     (item ? '<div class="item-preview"><div class="large-icon">' + entryIcon(item) + '</div><h3>' + escape(item.name) + '</h3></div>' +
       '<dl>' + fields.map(([key, value]) => '<dt>' + label(key) + '</dt><dd>' + escape(value) + '</dd>').join('') + '</dl>' +
-      (documentState.preview == null ? '' : '<section class="text-preview"><h2>' + label('preview') + '</h2><pre>' + escape(documentState.preview) + '</pre></section>') :
-      '<div class="panel-empty">' + icon('inspector') + '<p>' + (selectedPaths.size > 1 ? selectionCount() : label('noSelection')) + '</p></div>') + '</div></aside>';
+      (remote || documentState.preview == null ? '' : '<section class="text-preview"><h2>' + label('preview') + '</h2><pre>' + escape(documentState.preview) + '</pre></section>') :
+      '<div class="panel-empty">' + icon('inspector') + '<p>' + (!remote && selectedPaths.size > 1 ? selectionCount() : label('noSelection')) + '</p></div>') + '</div></aside>';
 }
 function syncSelection(items) {
-  if (documentState.mode === 'viewer') updateListing(items);
-  for (const entry of app.querySelectorAll('[data-action="select"]')) {
-    entry.setAttribute('aria-pressed', String(selectedPaths.has(entry.dataset.value)));
+  if (displayMode() === 'viewer') updateListing(items);
+  for (const entry of app.querySelectorAll('.entry[data-action=select], .entry[data-action=remoteEntry]')) {
+    const selected = remoteFiles.active ? remoteFiles.selected?.path === entry.dataset.value : selectedPaths.has(entry.dataset.value);
+    entry.setAttribute('aria-pressed', String(selected));
   }
   const panel = app.querySelector('.inspector');
   if (panel) panel.outerHTML = inspector();
@@ -542,24 +906,39 @@ function syncSelection(items) {
   if (tools) tools.innerHTML = fileActions();
 }
 function selectionCount() {
-  return t('selected').replace('{n}', new Intl.NumberFormat(locale()).format(selectedPaths.size));
+  const count = remoteFiles.active ? Number(Boolean(remoteFiles.selected)) : selectedPaths.size;
+  return count ? t('selected').replace('{n}', new Intl.NumberFormat(locale()).format(count)) : '';
 }
 function itemCount(items) {
   return t('count').replace('{n}', new Intl.NumberFormat(locale()).format(items.length));
 }
 function updateStatus(items) {
-  app.querySelector('.status-selection').textContent = selectedPaths.size ? selectionCount() : '';
+  app.querySelector('.status-selection').textContent = selectionCount();
   app.querySelector('.status-count').textContent = itemCount(items);
 }
 function status(items) {
-  const control = sizeControls[documentState.mode];
+  const control = sizeControls[displayMode()];
   const slider = control ? '<input id="' + control.id + '" type="range" min="' + control.min + '" max="' + control.max +
     '" step="1" value="' + layout.size(control.field) + '" title="' + label(control.field) +
     '" aria-label="' + label(control.field) + '">' : '';
-  return '<span class="status-selection">' + (selectedPaths.size ? escape(selectionCount()) : '') +
+  return '<span class="status-selection">' + escape(selectionCount()) +
     '</span><span class="status-end"><span class="status-count">' + escape(itemCount(items)) + '</span>' + slider + '</span>';
 }
 function fileActions() {
+  if (remoteFiles.active) {
+    const item = remoteFiles.selected;
+    const choices = [
+      ...(remoteFiles.location.can_upload ? ['remoteUpload', 'remoteUploadFolder'] : []),
+      'remoteBookmarkAdd', 'remoteQueue', 'remoteServerSettings', 'remoteDisconnect'
+    ];
+    return button('open', 'open', { name: 'remoteOpen', disabled: !remoteFiles.canOpen(item) }) +
+      button('refresh', 'refresh', { name: 'remoteRefresh' }) +
+      button(item?.kind === 'folder' ? 'remoteDownloadFolder' : 'remoteDownload', 'downloads', { name: 'remoteDownload', disabled: !remoteFiles.canDownload(item) }) +
+      '<div class="settings-wrap">' + button('actions', 'more', { pressed: menuOpen }) + (menuOpen ?
+        '<section class="settings" aria-label="' + label('actions') + '">' + choices.map(name =>
+          '<button type="button" class="settings-action" ' + action(name) + '>' + label(name) + '</button>').join('') +
+        '</section>' : '') + '</div>';
+  }
   const selected = !!documentState.selected;
   return button('open', 'open', { disabled: !selected }) + button('refresh') +
     (demo ? '' : button('newFolder', 'newFolder', { name: 'mkdir' }) + button('rename', 'rename', { disabled: !selected }) +
@@ -583,7 +962,7 @@ function restoreListingScroll(list, position) {
     column.querySelector('.column-body').scrollTop = position.columns.get(column.dataset.folder) ?? 0;
   }
 }
-function render(selectionOnly = false, preserveScroll = true) {
+function render(selectionOnly = false, preserveScroll = true, preserveFocus = true) {
   if (isAiWindow) {
     if (!aiRoot.isConnected) app.replaceChildren(aiRoot);
     showAi().catch(notify);
@@ -597,9 +976,10 @@ function render(selectionOnly = false, preserveScroll = true) {
     if (host) {
       const ai = preferenceSection === 'ai';
       host.append(ai ? aiRoot : serverRoot);
-      const id = ai ? null : pendingBookmark;
-      if (!ai) pendingBookmark = null;
-      (ai ? showAi() : showRemote(id)).catch(notify);
+      const request = ai ? undefined : pendingBookmark;
+      if (!ai) pendingBookmark = undefined;
+      if (!ai && tauri) remoteSettings.refreshBookmarks().catch(notify);
+      (ai ? showAi() : remoteSettings.show(request)).catch(notify);
     }
     return;
   }
@@ -613,23 +993,30 @@ function render(selectionOnly = false, preserveScroll = true) {
     app.innerHTML = desktopBar(label('inspector'), button('dock')) + inspector();
     return;
   }
-  const items = visible(documentState.entries, query);
-  if (selectionOnly && documentState.mode !== 'columns' && app.querySelector('.entries')) {
+  const items = visible(currentEntries(), query);
+  if (selectionOnly && !remoteFiles.active && documentState.mode !== 'columns' && app.querySelector('.entries')) {
     syncSelection(items);
     layout.observe();
     return;
   }
-  const active = document.activeElement;
-  const focused = ['search','path-input'].includes(active?.id) ? '#' + active.id : null;
+  const active = preserveFocus ? document.activeElement : null;
+  const tabScroll = app.querySelector('.file-tab-strip')?.scrollLeft;
+  const title = active?.dataset.pathMenu;
+  const focused = title ? '[data-path-menu="' + title + '"]' :
+    ['search','path-input'].includes(active?.id) ? '#' + active.id : null;
+  if (app.querySelector('[data-path-menu][aria-expanded=true]')) closeContextMenu();
   const caret = active?.id === 'path-input' ? [active.selectionStart, active.selectionEnd] : null;
   const previousListing = app.querySelector('.entries');
   const scroll = preserveScroll ? listingScroll(previousListing) : null;
-  const viewerClass = { viewer: 'viewer', viewerGrid: 'viewer-grid' }[documentState.mode];
+  const viewerClass = { viewer: 'viewer', viewerGrid: 'viewer-grid' }[displayMode()];
   const revealTile = viewerClass && (!preserveScroll || !previousListing?.classList.contains(viewerClass));
   const controls = '<div class="file-actions">' + fileActions() + '</div>';
-  const titlebar = fileWindowChrome ? desktopBar('Layer') : '';
-  app.innerHTML = titlebar + '<div class="file-window">' + launcher.bar(documentState.path) + '<div class="file-content">' + toolbar() + '<div class="workspace">' + side() + '<main><div class="folder-heading">' + directoryHeading() + controls + '</div>' + listing(items) + '</main>' +
-    (documentState.inspector === 'docked' ? inspector() : '') + '</div>' + crumbs() + '<footer class="status">' + status(items) + '</footer></div></div>';
+  const titlebar = fileWindowChrome ? desktopBar(escape(currentTitle()), undefined, attr(currentPath())) : '';
+  app.innerHTML = titlebar + '<div class="file-window">' + launcher.bar(remoteFiles.active ? null : documentState.path) + '<div class="file-content">' + toolbar() + tabBar() + '<div class="workspace">' + side() + '<main id="file-tab-panel"><div class="folder-heading">' + directoryHeading() + controls + '</div>' + listing(items) + '</main>' +
+    ((remoteFiles.active ? remoteInfoVisible : documentState.inspector === 'docked') ? inspector() : '') + '</div>' + crumbs() + '<footer class="status">' + status(items) + '</footer></div></div>';
+  const strip = app.querySelector('.file-tab-strip');
+  if (strip && tabScroll !== undefined) strip.scrollLeft = tabScroll;
+  if (active?.matches('.file-tab-select')) app.querySelector('.file-tab-select[aria-selected=true]')?.focus({ preventScroll: true });
   layout.observe();
   loadViewerMedia(app.querySelector('.viewer'), invoke);
   refreshThumbnails(app);
@@ -638,15 +1025,18 @@ function render(selectionOnly = false, preserveScroll = true) {
   restoreListingScroll(app.querySelector('.entries'), scroll);
   if (revealTile) app.querySelector('.viewer-tile[aria-pressed=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   if (focused) app.querySelector(focused)?.focus();
+  if (active?.dataset.orderGroup) sidebarRow(active.dataset.orderGroup, active.dataset.orderId)?.focus({ preventScroll: true });
   if (caret) app.querySelector(focused)?.setSelectionRange(...caret);
   if (active?.classList.contains('entry')) {
     [...app.querySelectorAll('.entry')].find(element =>
       element.dataset.value === active.dataset.value && element.dataset.action === active.dataset.action
     )?.focus({ preventScroll: true });
   }
+  restoreEntryRename();
 }
 // Keep toolbar and breadcrumb DOM nodes alive during background changes, including IME composition.
 function renderFolderUpdate() {
+  if (remoteFiles.active) return;
   const list = app.querySelector('.entries');
   if (!list) { render(); return; }
   const scroll = listingScroll(list);
@@ -660,6 +1050,7 @@ function renderFolderUpdate() {
     entry.dataset.action === focused.dataset.action && entry.dataset.value === focused.dataset.value)?.focus({preventScroll: true});
   syncSelection(items);
   layout.observe();
+  restoreEntryRename();
 }
 
 function listenForFolderUpdates(owner) {
@@ -691,10 +1082,18 @@ function notify(error) {
   noticeTimer = setTimeout(() => { message.hidden = true; }, 6000);
 }
 function send(name, value, targets) {
+  const tab = activeTab;
   actionQueue = actionQueue.then(async () => {
-    const oldPath = documentState?.path;
-    if (typeof value === 'function') value = value();
-    documentState = await invoke('dispatch', { action: name, value, targets });
+    const oldPath = tab.document?.path ?? documentState?.path;
+    if (typeof value === 'function') {
+      if (tab !== activeTab) return false;
+      value = value();
+    }
+    const snapshot = await invoke('dispatch', { action: name, value, targets, tabId: tauri ? tab.id : undefined });
+    tab.document = snapshot;
+    if (tab !== activeTab) return true;
+    documentState = snapshot;
+    if (remoteFiles.active && ['refresh', 'refreshWatched', 'navigate'].includes(name)) return true;
     const wasEditing = name === 'go' && pathDraft !== null;
     if (name === 'go' || oldPath !== documentState.path) pathDraft = null;
     const navigated = oldPath !== documentState.path;
@@ -712,13 +1111,15 @@ function send(name, value, targets) {
         ? t('moveRecovery') + ' ' + reason.slice(recovery.length) : t(reason);
       notify(entry + ' — ' + detail);
     }
+    return true;
   }).catch(error => {
-    if (name === 'go' && pathDraft !== null) {
+    if (tab === activeTab && name === 'go' && pathDraft !== null) {
       const field = app.querySelector('#path-input');
       field?.setAttribute('aria-invalid', 'true');
       field?.focus();
     }
     notify(error);
+    return false;
   });
   return actionQueue;
 }
@@ -745,6 +1146,77 @@ function selectRange(path) {
     return start < 0 || end < 0 ? [path] : paths.slice(Math.min(start, end), Math.max(start, end) + 1);
   });
 }
+function findRenameEntry(path) {
+  return [...app.querySelectorAll('button.entry[data-action=select][aria-pressed=true]')].find(row =>
+    row.dataset.value === path && row.querySelector('.entry-filename'));
+}
+function restoreEntryRename() {
+  if (!entryRename || entryRename.field.isConnected) return;
+  const { path, field } = entryRename;
+  const row = documentState.selected?.path === path ? findRenameEntry(path) : null;
+  if (!row) { entryRename = null; return; }
+
+  // Replace the button while editing to keep the two controls separate.
+  const editor = document.createElement('div');
+  editor.className = row.className + ' entry-editing';
+  editor.append(...row.cloneNode(true).childNodes);
+  editor.querySelector('.entry-filename').replaceWith(field);
+  entryRename.row = row;
+  row.replaceWith(editor);
+  field.focus({ preventScroll: true });
+}
+function closeEntryRename(refocus = false) {
+  const { field, row } = entryRename;
+  entryRename = null;
+  field.closest('.entry-editing')?.replaceWith(row);
+  if (refocus) row.focus({ preventScroll: true });
+}
+function beginEntryRename(path) {
+  const item = documentState.selected;
+  if (entryRename || item?.path !== path || !findRenameEntry(path)) return false;
+  lastPointer = null;
+  const field = document.createElement('input');
+  field.type = 'text';
+  field.className = 'entry-rename-input';
+  field.setAttribute('aria-label', t('rename'));
+  field.autocomplete = 'off';
+  field.autocapitalize = 'off';
+  field.spellcheck = false;
+  field.dir = 'auto';
+  field.value = item.name;
+  const edit = { path, field };
+  entryRename = edit;
+
+  field.addEventListener('blur', () => {
+    queueMicrotask(() => {
+      if (entryRename === edit && field.isConnected && document.activeElement !== field) closeEntryRename();
+    });
+  });
+  field.addEventListener('input', () => field.removeAttribute('aria-invalid'));
+  field.addEventListener('keydown', async event => {
+    if (event.isComposing || event.keyCode === 229 || !['Enter', 'Escape'].includes(event.key)) return;
+    event.preventDefault();
+    if (field.readOnly) return;
+    if (event.key === 'Escape' || field.value === item.name) { closeEntryRename(true); return; }
+
+    field.readOnly = true;
+    const renamed = await send('rename', field.value, [path]);
+    if (renamed) {
+      if (selectionAnchor === path) selectionAnchor = documentState.selected?.path;
+      if (entryRename === edit) closeEntryRename(true);
+      else if (document.activeElement === document.body) findRenameEntry(documentState.selected?.path)?.focus({ preventScroll: true });
+    } else if (entryRename === edit && field.isConnected) {
+      field.readOnly = false;
+      field.setAttribute('aria-invalid', 'true');
+      field.focus({ preventScroll: true });
+    }
+  });
+
+  restoreEntryRename();
+  const suffix = item.kind === 'file' ? filenameSuffix(item.name) : null;
+  field.setSelectionRange(0, suffix?.index > 0 ? suffix.index : field.value.length);
+  return true;
+}
 function promptFor(name, paths) {
   if (dialog.open) return;
   const selection = documentState.selected;
@@ -757,13 +1229,18 @@ function promptFor(name, paths) {
   document.querySelector('#confirm').textContent = t('confirm');
   input.hidden = name === 'trash';
   input.setAttribute('aria-label', t(name === 'go' ? 'location' : 'name'));
-  input.value = name === 'rename' ? (paths ? documentState.entries.find(e => e.path === paths[0]).name : selection.name) : name === 'go' ? documentState.path : '';
+  const remoteLocation = name === 'remoteBookmarkAdd' ? remoteFiles.location : null;
+  input.value = remoteLocation ? remoteLocation.server.slice(0, 120) : name === 'rename' ? (paths ? documentState.entries.find(e => e.path === paths[0]).name : selection.name) : name === 'go' ? documentState.path : '';
   dialog.returnValue = '';
   dialog.showModal();
   if (input.hidden) document.querySelector('#cancel').focus();
   else { input.focus(); input.select(); }
   dialog.addEventListener('close', () => {
-    if (dialog.returnValue === 'confirm') send(name, input.hidden ? undefined : input.value, paths);
+    if (dialog.returnValue !== 'confirm') return;
+    if (remoteLocation) {
+      invoke('remote_bookmark_save', { name: input.value, path: remoteLocation.path, sessionId: remoteLocation.session_id })
+        .then(() => notify('remoteBookmarkSaved')).catch(notify);
+    } else send(name, input.hidden ? undefined : input.value, paths);
   }, { once: true });
 }
 function openListingEntry(path) {
@@ -773,6 +1250,7 @@ function openListingEntry(path) {
   return send('open', path);
 }
 app.addEventListener('click', event => {
+  if (openPathMenu(event)) return;
   const pin = event.target.closest('button[data-rail]');
   if (pin) { launcher.handle(pin.dataset.rail, pin.dataset.pin, documentState.path).catch(notify); return; }
   const target = event.target.closest('button[data-action]');
@@ -791,8 +1269,44 @@ app.addEventListener('click', event => {
   if (['copy', 'cut', 'paste'].includes(name)) { editFiles(name); return; }
   if (name === 'ai') { openAiWindow(); return; }
   if (name === 'viewerStep') { send('select', value); return; }
-  if (name === 'remote') { showRemote().catch(notify); return; }
+  if (name === 'remote') { showServer().catch(notify); return; }
+  if (name === 'toggleTabs') { toggleTabBar(); return; }
+  if (name === 'newTab') { duplicateTab(); return; }
+  if (name === 'selectTab') { selectTab(value); return; }
+  if (name === 'closeTab') { closeTab(value); return; }
+  if (name === 'back' || name === 'forward') { stepLocation(name === 'forward'); return; }
+  if (name === 'navigate') { sidebarOpen = false; openLocal(value); return; }
+  if (remoteFiles.active && name === 'mode') { remoteFiles.setMode(value); return; }
+  if (remoteFiles.active && name === 'inspector') { remoteInfoVisible = !remoteInfoVisible; render(); return; }
+  if (name === 'remoteBrowse') { browseServer(value); return; }
+  if (name === 'remoteEntry') {
+    const now = performance.now();
+    const double = event.detail && lastPointer?.value === value && now - lastPointer.time < doubleClickDelay;
+    lastPointer = double || !event.detail ? null : { value, time: now };
+    remoteFiles.select(value);
+    syncSelection(visible(currentEntries(), query));
+    if (double) remoteFiles.open(remoteFiles.selected);
+    return;
+  }
+  if (name === 'remoteOpen') { remoteFiles.open(remoteFiles.selected); return; }
+  if (name === 'remoteRefresh') { remoteFiles.refresh(); return; }
+  if (name === 'remoteDownload') { remoteFiles.download(remoteFiles.selected); return; }
+  if (remoteFiles.active && ['remoteUpload', 'remoteUploadFolder', 'remoteBookmarkAdd', 'remoteQueue', 'remoteServerSettings', 'remoteDisconnect'].includes(name)) {
+    menuOpen = false;
+    render();
+    if (name === 'remoteUpload' || name === 'remoteUploadFolder') remoteFiles.upload(name === 'remoteUploadFolder');
+    if (name === 'remoteBookmarkAdd') promptFor(name);
+    if (name === 'remoteQueue') remotePanels.open();
+    if (name === 'remoteServerSettings') openPreferences('server');
+    if (name === 'remoteDisconnect') remoteFiles.disconnect().catch(notify);
+    return;
+  }
   if (name === 'serverBookmark') { openServerBookmark(value).catch(notify); return; }
+  if (name === 'remoteBookmarkRegister') { openPreferences('server', null, true); return; }
+  if (name === 'remoteBookmarkImport' || name === 'remoteBookmarkExport') {
+    bookmarkFile(name === 'remoteBookmarkImport').catch(notify);
+    return;
+  }
   if (name === 'transferQueue') { remotePanels.open(); return; }
   if (name === 'settings') { openPreferences(); return; }
   if (name === 'preferenceSection') {
@@ -818,10 +1332,13 @@ app.addEventListener('click', event => {
       return;
     }
     const now = performance.now();
-    const double = event.detail && lastPointer?.value === value && now - lastPointer.time < 480;
+    const double = event.detail && lastPointer?.value === value && now - lastPointer.time < doubleClickDelay;
     lastPointer = double || !event.detail ? null : { value, time: now };
     if (double) openListingEntry(value);
-    else send('select', value);
+    else if (event.detail && event.target.closest('.entry-filename') && documentState.selected?.path === value) {
+      // A second click within this window still opens the item.
+      entryRenameTimer = setTimeout(() => beginEntryRename(value), doubleClickDelay);
+    } else send('select', value);
     return;
   }
   if (name === 'child') {
@@ -836,14 +1353,15 @@ app.addEventListener('click', event => {
   }
   if (name === 'inspector' && documentState.inspector === 'floating') { send('float'); return; }
   menuOpen = false;
-  if (name === 'navigate') sidebarOpen = false;
   if (['mkdir', 'rename', 'trash', 'go'].includes(name)) { render(); promptFor(name); return; }
   send(name, value);
 });
 app.addEventListener('submit', event => {
   if (event.target.matches('.address-line')) {
     event.preventDefault();
-    send('go', event.target.querySelector('input').value);
+    const path = event.target.querySelector('input').value;
+    if (remoteFiles.active) browseServer(path);
+    else send('go', path);
     return;
   }
   if (!event.target.matches('.home-setting')) return;
@@ -878,10 +1396,17 @@ app.addEventListener('input', event => {
   }
   if (event.target.id !== 'search') return;
   query = event.target.value;
-  const items = visible(documentState.entries, query);
+  const items = visible(currentEntries(), query);
   updateListing(items);
   layout.observe();
   updateStatus(items);
+  if (remoteFiles.active) {
+    if (remoteFiles.selected && !items.some(item => item.path === remoteFiles.selected.path)) {
+      remoteFiles.select();
+      syncSelection(items);
+    }
+    return;
+  }
   const visiblePaths = new Set(items.map(item => item.path));
   if ([...selectedPaths].some(path => !visiblePaths.has(path))) {
     selectPaths(() => [...selectedPaths].filter(path => visiblePaths.has(path)));
@@ -894,6 +1419,7 @@ input.addEventListener('keydown', event => {
   }
 });
 document.addEventListener('pointerdown', event => {
+  clearTimeout(entryRenameTimer);
   if (pathDraft !== null && !event.target.closest('.address-line')) {
     pathDraft = null;
     app.querySelector('.crumbs').outerHTML = crumbs();
@@ -913,15 +1439,31 @@ document.addEventListener('click', event => {
   else closeCurrentWindow();
 });
 document.addEventListener('keydown', event => {
+  clearTimeout(entryRenameTimer);
   if (event.defaultPrevented || event.isComposing || document.querySelector('dialog[open]')) return;
   const key = event.key.toLowerCase();
   const closeShortcut = (mac ? event.metaKey : event.ctrlKey) && key === 'w' && !event.altKey && !event.shiftKey;
   if ((isAiWindow && key === 'escape') || (app.querySelector('.window-bar') && closeShortcut)) {
     event.preventDefault();
-    closeCurrentWindow();
+    if (closeShortcut && tabs.length > 1 && !floating && !isPreferences) closeTab(activeTab.id);
+    else closeCurrentWindow();
     return;
   }
   if (!documentState || floating || isPreferences) return;
+  if (tauri && (mac ? event.metaKey : event.ctrlKey) && key === 't' && !event.altKey) {
+    event.preventDefault();
+    duplicateTab();
+    return;
+  }
+  if (tauri && tabs.length > 1 && ((event.ctrlKey && key === 'tab') ||
+      (event.target.matches('.file-tab-select') && ['arrowleft', 'arrowright', 'home', 'end'].includes(key)))) {
+    event.preventDefault();
+    const index = tabs.indexOf(activeTab);
+    const direction = key === 'arrowleft' || event.shiftKey ? -1 : 1;
+    const next = key === 'home' ? 0 : key === 'end' ? tabs.length - 1 : (index + direction + tabs.length) % tabs.length;
+    selectTab(tabs[next].id);
+    return;
+  }
   if ((event.ctrlKey || event.metaKey) && key === 'l') { event.preventDefault(); editPath(); return; }
   if (key === 'escape' && pathDraft !== null) {
     event.preventDefault(); pathDraft = null;
@@ -936,6 +1478,25 @@ document.addEventListener('keydown', event => {
   if (key === 'escape' && menuOpen) { menuOpen = false; render(); return; }
   if ((event.ctrlKey || event.metaKey) && key === 'f') { event.preventDefault(); app.querySelector('#search')?.focus(); return; }
   if (event.target.closest('input, select, textarea, audio, video, [role=separator], [contenteditable=true]')) return;
+  if (remoteFiles.active) {
+    if (key === 'f5') { event.preventDefault(); remoteFiles.refresh(); }
+    if (event.altKey && ['arrowleft', 'arrowright', 'arrowup'].includes(key)) {
+      event.preventDefault();
+      if (key === 'arrowup') {
+        const parent = remoteFiles.crumbs().at(-2);
+        if (parent) browseServer(parent[0]);
+      } else stepLocation(key === 'arrowright');
+      return;
+    }
+    const entry = event.target.closest('[data-action=remoteEntry]');
+    if (entry && key === 'enter') { event.preventDefault(); remoteFiles.open(remoteFiles.getEntry(entry.dataset.value)); }
+    return;
+  }
+  if (event.altKey && ['arrowleft', 'arrowright'].includes(key)) {
+    event.preventDefault();
+    stepLocation(key === 'arrowright');
+    return;
+  }
   if (documentState.mode === 'viewer' && ['arrowleft', 'arrowright'].includes(key) && !event.altKey && !event.ctrlKey && !event.metaKey) {
     const items = visible(documentState.entries, query);
     const index = items.findIndex(item => item.path === documentState.selected?.path);
@@ -959,7 +1520,10 @@ document.addEventListener('keydown', event => {
     promptFor('mkdir');
     return;
   }
-  if (key === 'f2' && !demo && documentState.selected) { event.preventDefault(); promptFor('rename'); }
+  if (key === 'f2' && !demo && documentState.selected) {
+    event.preventDefault();
+    if (!beginEntryRename(documentState.selected.path)) promptFor('rename');
+  }
   if (key === 'f5') { event.preventDefault(); send('refresh'); }
   if (event.altKey && ['arrowleft', 'arrowright', 'arrowup'].includes(key)) {
     event.preventDefault();
@@ -973,7 +1537,8 @@ document.addEventListener('keydown', event => {
     event.preventDefault();
     openListingEntry(row.dataset.value);
   }
-  if (row?.closest('.viewer-grid') && ['arrowleft', 'arrowright', 'arrowup', 'arrowdown'].includes(key)) {
+  if (row?.closest('.grid-items, .viewer-grid') && !event.altKey && !event.ctrlKey && !event.metaKey &&
+      ['arrowleft', 'arrowright', 'arrowup', 'arrowdown'].includes(key)) {
     event.preventDefault();
     const grid = row.parentElement;
     const direction = key === 'arrowleft' || key === 'arrowup' ? -1 : 1;
@@ -1010,27 +1575,59 @@ render();
 if (isPreferences) { await launcher.load().catch(notify); render(); }
 if (isPreferences && tauri) {
   await tauri.event.listen('preferences-bookmark', ({ payload }) => {
-    pendingBookmark = payload;
+    const [id, edit, sessionId] = payload;
+    pendingBookmark = { id, edit, sessionId };
     preferenceSection = 'server';
     render();
   });
   await tauri.event.listen('preferences-section', ({ payload }) => {
-    if (sectionIds.includes(payload)) { preferenceSection = payload; render(); }
+    if (sectionIds.includes(payload)) {
+      if (payload === 'server') pendingBookmark = { id: null, edit: false };
+      preferenceSection = payload;
+      render();
+    }
+  });
+  await tauri.event.listen('remote-session-changed', () => {
+    if (preferenceSection === 'server') remoteSettings.show().catch(notify);
+  });
+  await tauri.event.listen('remote-bookmarks-changed', () => {
+    if (preferenceSection === 'server') remoteSettings.refreshBookmarks().catch(notify);
   });
 }
 if (!isPreferences && !isAiWindow) try {
   if (tauri) {
     const owner = tauri.window.getCurrentWindow().label.replace(/^inspector-/, '');
     await tauri.event.listen('document-change-' + owner, ({payload}) => {
-      if (floating || documentState?.inspector !== payload.inspector) { documentState = payload; render(); }
+      if (floating || ((!payload.tab_id || payload.tab_id === activeTab.id) && documentState?.inspector !== payload.inspector)) {
+        documentState = payload;
+        activeTab.document = payload;
+        render();
+      }
     });
     if (!floating) {
+      tabBarVisible = await invoke('file_tab_bar_visibility', { toggle: false });
       await tauri.event.listen('remote-bookmarks-changed', () => reloadServerBookmarks().catch(notify));
-      await tauri.event.listen('remote-upload-finished', () => { if (serverRoot.open) showRemote().catch(notify); });
+      await tauri.event.listen('remote-session-changed', ({payload}) => {
+        if (payload?.connected === false) sessionEnded(payload.session_id);
+      });
+      await tauri.event.listen('remote-location-opened', ({payload}) => revealServer(payload),
+        { target: { kind: 'WebviewWindow', label: owner } });
+      await tauri.event.listen('remote-upload-finished', ({payload}) => {
+        for (const tab of tabs) {
+          if (tab.remote.location?.session_id !== payload) continue;
+          if (tab === activeTab) tab.remote.refresh(payload);
+          else tab.remoteDirty = true;
+        }
+      });
       await tauri.event.listen('remote-jobs-changed', remotePanels.update);
       await reloadServerBookmarks().catch(notify);
       await listenForFolderUpdates(owner);
-      installFileDrag(app, invoke, send, () => documentState, notify);
+      installFileDrag(app, invoke, send, () => remoteFiles.active ? null : documentState, notify);
+      installSidebarOrder(app, moveSidebarItem, notify);
+      await tauri.event.listen('sidebar-order-change', ({ payload }) => {
+        sidebarOrder = payload;
+        if (documentState) render();
+      });
       await tauri.event.listen('files-changed', ({payload: [source, folders]}) => {
         if (!documentState) return;
         if (source !== owner && (folders.includes(documentState.path) ||
@@ -1047,6 +1644,9 @@ if (!isPreferences && !isAiWindow) try {
   if (!floating && (tauri || demo)) await launcher.load().catch(notify);
   barEditor.load(launcher.toolbar());
   layout.load(launcher.layout());
+  sidebarOrder = launcher.sidebarOrder();
   documentState = demo && params.has('folder') ? await invoke('dispatch', { action: 'go', value: params.get('folder') }) : await invoke('snapshot');
+  activeTab.document = documentState;
+  if (documentState.tab_id) activeTab.id = documentState.tab_id;
   render();
 } catch (error) { notify(error); }

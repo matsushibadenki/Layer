@@ -1,5 +1,5 @@
 // SQLite bookmarks and transfer checkpoints adapted from FTP-client's BookmarkStore.
-use crate::remote::RemoteState;
+use crate::{remote::RemoteState, remote_bookmark_file::BookmarkOptions};
 use anyhow::{anyhow, ensure, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -31,6 +31,8 @@ pub struct ServerProfile {
     pub endpoint: Option<String>,
     pub force_path_style: bool,
     pub account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) bookmark_options: Option<BookmarkOptions>,
 }
 
 impl ServerProfile {
@@ -38,6 +40,11 @@ impl ServerProfile {
         let mut profile = self.clone();
         profile.start_path.clear();
         profile.key_path = None;
+        profile.bookmark_options = None;
+        if matches!(profile.protocol.as_str(), "s3" | "googleDrive") {
+            profile.port = 0;
+            profile.username.clear();
+        }
         if profile.protocol != "smb" {
             profile.share.clear();
             profile.domain.clear();
@@ -63,8 +70,8 @@ impl ServerProfile {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Bookmark {
-    id: String,
-    name: String,
+    pub(crate) id: String,
+    pub(crate) name: String,
     pub(crate) profile: ServerProfile,
 }
 
@@ -127,13 +134,43 @@ fn decode<T: DeserializeOwned>(value: String) -> rusqlite::Result<T> {
     })
 }
 
-fn job_from_row(row: &rusqlite::Row<'_>, identity: Option<&str>) -> rusqlite::Result<Job> {
+const ORDERED_BOOKMARKS: &str = "FROM bookmarks b LEFT JOIN bookmark_positions p ON b.id = p.id
+     ORDER BY p.position IS NULL DESC, p.position DESC, b.rowid DESC";
+const INSERT_BOOKMARK: &str = "INSERT INTO bookmarks (id, name, profile) VALUES (?1, ?2, ?3)";
+
+fn bookmark_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Bookmark> {
+    Ok(Bookmark {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        profile: decode(row.get(2)?)?,
+    })
+}
+
+fn import_target(profile: &ServerProfile) -> String {
+    let mut profile = profile.clone();
+    profile.allow_plain = false;
+    profile.account = None;
+    if matches!(profile.protocol.as_str(), "ftp" | "ftps") {
+        profile.guest = false;
+    }
+    profile.identity()
+}
+
+fn same_import_target(previous: &ServerProfile, incoming: &ServerProfile, target: &str) -> bool {
+    import_target(previous) == target
+        && (previous.protocol != "googleDrive"
+            || previous.username.is_empty()
+            || incoming.username.is_empty()
+            || previous.username.eq_ignore_ascii_case(&incoming.username))
+}
+
+fn job_from_row(row: &rusqlite::Row<'_>, can_use: impl Fn(&str) -> bool) -> rusqlite::Result<Job> {
     let state: String = row.get(2)?;
     Ok(Job {
         id: row.get(0)?,
         transfer: decode(row.get(1)?)?,
         can_resume: matches!(state.as_str(), "failed" | "interrupted" | "queued")
-            && identity.is_some_and(|key| row.get::<_, String>(9).is_ok_and(|saved| key == saved)),
+            && row.get::<_, String>(9).is_ok_and(|saved| can_use(&saved)),
         state,
         detail: row.get(3)?,
         completed: row.get(4)?,
@@ -170,6 +207,10 @@ impl Store {
             PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS bookmarks (
                 id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, profile TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS bookmark_positions (
+                id TEXT PRIMARY KEY NOT NULL REFERENCES bookmarks(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS transfer_jobs (
                 id TEXT PRIMARY KEY NOT NULL, server_key TEXT NOT NULL, task TEXT NOT NULL,
@@ -225,18 +266,79 @@ impl Store {
         Ok(())
     }
 
-    pub fn bookmarks(&self) -> Result<Vec<Bookmark>> {
-        let db = self.database.lock().unwrap();
-        let mut query =
-            db.prepare("SELECT id, name, profile FROM bookmarks ORDER BY rowid DESC")?;
-        let rows = query.query_map([], |row| {
-            Ok(Bookmark {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                profile: decode(row.get(2)?)?,
-            })
-        })?;
+    fn read_bookmarks(db: &Connection) -> Result<Vec<Bookmark>> {
+        let mut query = db.prepare(&format!(
+            "SELECT b.id, b.name, b.profile {ORDERED_BOOKMARKS}"
+        ))?;
+        let rows = query.query_map([], bookmark_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn bookmarks(&self) -> Result<Vec<Bookmark>> {
+        Self::read_bookmarks(&self.database.lock().unwrap())
+    }
+
+    pub(crate) fn bookmark_export(&self) -> Result<(Vec<Bookmark>, String)> {
+        let db = self.database.lock().unwrap();
+        let date = db.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |row| {
+            row.get(0)
+        })?;
+        Ok((Self::read_bookmarks(&db)?, date))
+    }
+
+    pub(crate) fn merge_bookmarks(&self, bookmarks: Vec<Bookmark>) -> Result<()> {
+        let mut db = self.database.lock().unwrap();
+        let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut select =
+                transaction.prepare("SELECT id, name, profile FROM bookmarks WHERE id=?1")?;
+            let mut delete = transaction.prepare("DELETE FROM bookmarks WHERE id=?1")?;
+            let mut insert = transaction.prepare(INSERT_BOOKMARK)?;
+
+            for Bookmark {
+                mut id,
+                name,
+                mut profile,
+            } in bookmarks.into_iter().rev()
+            {
+                let target = import_target(&profile);
+                let mut existing = select.query_row([&id], bookmark_from_row).optional()?;
+                if existing
+                    .as_ref()
+                    .is_some_and(|old| !same_import_target(&old.profile, &profile, &target))
+                {
+                    // Retrying a file should update its earlier copy of a conflicting bookmark.
+                    let digest = openssl::sha::sha256(
+                        format!("{id}\0{target}\0{}", profile.username.to_lowercase()).as_bytes(),
+                    );
+                    id = uuid::Builder::from_custom_bytes(digest[..16].try_into().unwrap())
+                        .into_uuid()
+                        .to_string();
+                    existing = select.query_row([&id], bookmark_from_row).optional()?;
+                    while existing
+                        .as_ref()
+                        .is_some_and(|old| !same_import_target(&old.profile, &profile, &target))
+                    {
+                        id = uuid::Uuid::new_v4().to_string();
+                        existing = select.query_row([&id], bookmark_from_row).optional()?;
+                    }
+                }
+                if let Some(old) = existing {
+                    profile.allow_plain = old.profile.allow_plain;
+                    profile.account = old.profile.account;
+                    if matches!(profile.protocol.as_str(), "ftp" | "ftps") {
+                        profile.guest = old.profile.guest;
+                    }
+                    if profile.protocol == "googleDrive" && profile.username.is_empty() {
+                        profile.username = old.profile.username;
+                    }
+                    delete.execute([&id])?;
+                }
+                insert.execute(params![id, name, json(&profile)?])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     pub fn bookmark(&self, id: &str) -> Result<Bookmark> {
@@ -246,13 +348,7 @@ impl Store {
             .query_row(
                 "SELECT id, name, profile FROM bookmarks WHERE id=?1",
                 [id],
-                |row| {
-                    Ok(Bookmark {
-                        id: row.get(0)?,
-                        name: row.get(1)?,
-                        profile: decode(row.get(2)?)?,
-                    })
-                },
+                bookmark_from_row,
             )
             .optional()?
             .ok_or_else(|| anyhow!("remoteBookmarkMissing"))
@@ -260,10 +356,81 @@ impl Store {
 
     fn save_bookmark(&self, name: &str, profile: &ServerProfile) -> Result<()> {
         self.database.lock().unwrap().execute(
-            "INSERT INTO bookmarks VALUES (?1, ?2, ?3)",
+            INSERT_BOOKMARK,
             params![uuid::Uuid::new_v4().to_string(), name, json(profile)?],
         )?;
         Ok(())
+    }
+
+    fn put_bookmark(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        draft: ServerProfile,
+    ) -> Result<(), String> {
+        let mut db = self.database.lock().unwrap();
+        let result = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| "remoteQueueStorage")?;
+        let previous = id
+            .map(|id| {
+                result
+                    .query_row("SELECT profile FROM bookmarks WHERE id=?1", [id], |row| {
+                        decode(row.get(0)?)
+                    })
+                    .optional()
+                    .map_err(|_| "remoteQueueStorage")?
+                    .ok_or("remoteBookmarkMissing")
+            })
+            .transpose()?;
+        let profile = normalized_bookmark(draft, previous)?;
+        let data = json(&profile).map_err(|_| "remoteQueueStorage")?;
+        if let Some(id) = id {
+            result.execute(
+                "UPDATE bookmarks SET name=?2, profile=?3 WHERE id=?1",
+                params![id, name, data],
+            )
+        } else {
+            result.execute(
+                INSERT_BOOKMARK,
+                params![uuid::Uuid::new_v4().to_string(), name, data],
+            )
+        }
+        .map_err(|_| "remoteQueueStorage")?;
+        result.commit().map_err(|_| "remoteQueueStorage".to_owned())
+    }
+
+    fn reorder_bookmark(&self, source: &str, target: &str, after: bool) -> Result<(), String> {
+        let mut db = self.database.lock().unwrap();
+        let transaction = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| "remoteQueueStorage")?;
+        {
+            let mut ids = transaction
+                .prepare(&format!("SELECT b.id {ORDERED_BOOKMARKS}"))
+                .map_err(|_| "remoteQueueStorage")?;
+            let mut order = ids
+                .query_map([], |row| row.get(0))
+                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<String>>>())
+                .map_err(|_| "remoteQueueStorage")?;
+            if !crate::launcher::move_in_order(&mut order, source, target, after) {
+                return Err("remoteBookmarkMissing".into());
+            }
+            let mut update = transaction
+                .prepare(
+                    "INSERT INTO bookmark_positions (id, position) VALUES (?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET position=excluded.position",
+                )
+                .map_err(|_| "remoteQueueStorage")?;
+            for (index, id) in order.iter().rev().enumerate() {
+                update
+                    .execute(params![id, index + 1])
+                    .map_err(|_| "remoteQueueStorage")?;
+            }
+        }
+        transaction
+            .commit()
+            .map_err(|_| "remoteQueueStorage".to_owned())
     }
 
     pub fn enqueue(&self, key: &str, tasks: &[Transfer]) -> Result<()> {
@@ -279,15 +446,23 @@ impl Store {
         Ok(())
     }
 
-    pub fn jobs(&self, key: Option<&str>) -> Result<Vec<Job>> {
+    pub fn jobs(&self, can_use: impl Fn(&str) -> bool) -> Result<Vec<Job>> {
         let db = self.database.lock().unwrap();
         let mut query = db.prepare(&format!(
             "SELECT {JOB_COLUMNS} FROM transfer_jobs ORDER BY
              CASE state WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'interrupted' THEN 2 WHEN 'failed' THEN 3 ELSE 4 END,
              rowid DESC LIMIT 1000"
         ))?;
-        let rows = query.query_map([], |row| job_from_row(row, key))?;
+        let rows = query.query_map([], |row| job_from_row(row, &can_use))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn job_server(&self, id: &str) -> Result<String> {
+        Ok(self.database.lock().unwrap().query_row(
+            "SELECT server_key FROM transfer_jobs WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn resume(&self, id: &str, key: &str) -> Result<()> {
@@ -304,7 +479,7 @@ impl Store {
         let db = self.database.lock().unwrap();
         let row = db.query_row(&format!(
             "SELECT {JOB_COLUMNS} FROM transfer_jobs WHERE state='queued' AND server_key=?1 ORDER BY rowid LIMIT 1"
-        ), [key], |row| job_from_row(row, Some(key))).optional()?;
+        ), [key], |row| job_from_row(row, |saved| saved == key)).optional()?;
         if let Some(job) = &row {
             db.execute(
                 "UPDATE transfer_jobs SET state='running', current_bytes=0, detail='' WHERE id=?1",
@@ -449,6 +624,145 @@ pub async fn remote_bookmark_save(
     Ok(())
 }
 
+fn normalized_bookmark(
+    draft: ServerProfile,
+    previous: Option<ServerProfile>,
+) -> Result<ServerProfile, String> {
+    let path = draft.start_path.trim();
+    let path = if draft.protocol == "smb" {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
+    };
+    let path = if path.starts_with('/') {
+        path
+    } else {
+        format!("/{path}")
+    };
+    let start_path = crate::remote::checked_path(&path)?.to_owned();
+    let mut profile = ServerProfile {
+        start_path,
+        protocol: draft.protocol,
+        ..Default::default()
+    };
+    match profile.protocol.as_str() {
+        "s3" => {
+            if draft.bucket.trim().is_empty() || draft.region.trim().is_empty() {
+                return Err("remoteS3BookmarkFields".into());
+            }
+            profile.bucket = draft.bucket.trim().to_owned();
+            profile.region = draft.region.trim().to_owned();
+            profile.endpoint = draft
+                .endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(crate::s3_client::validated_endpoint)
+                .transpose()
+                .map_err(|error| error.to_string())?
+                .map(|value| value.to_string());
+            profile.force_path_style = draft.force_path_style;
+        }
+        "googleDrive" => {}
+        "sftp" | "cloudFtp" | "ftp" | "ftps" | "webdav" | "smb" => {
+            profile.host = crate::remote::checked_host(&draft.host, draft.port)
+                .map_err(|error| error.to_string())?
+                .to_ascii_lowercase();
+            profile.port = draft.port;
+            profile.username = draft.username.trim().to_owned();
+            let ftp = matches!(profile.protocol.as_str(), "ftp" | "ftps");
+            profile.guest = (ftp || profile.protocol == "smb") && draft.guest;
+            profile.allow_plain = profile.protocol == "ftp" && draft.allow_plain;
+            if profile.username.is_empty() && !profile.guest {
+                return Err("remoteBookmarkUsername".into());
+            }
+            if profile.username.is_empty() && ftp {
+                profile.username = "anonymous".into();
+            }
+            if profile.protocol == "smb" {
+                profile.share = draft.share.trim().to_owned();
+                profile.domain = draft.domain.trim().to_owned();
+                if profile.share.is_empty() {
+                    return Err("remoteBookmarkShare".into());
+                }
+            }
+            if matches!(profile.protocol.as_str(), "sftp" | "cloudFtp") {
+                profile.key_path = draft.key_path.filter(|path| !path.trim().is_empty());
+                profile.fingerprint = draft
+                    .fingerprint
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty());
+            }
+        }
+        _ => return Err("unsupported".into()),
+    }
+    if let Some(old) = previous {
+        if profile.protocol == old.protocol
+            && matches!(profile.protocol.as_str(), "googleDrive" | "s3")
+        {
+            profile.account = old.account;
+            profile.username = old.username;
+            profile.port = old.port;
+        }
+        if (profile.host != old.host || profile.port != old.port)
+            && profile.fingerprint == old.fingerprint
+        {
+            profile.fingerprint = None;
+        }
+        profile.bookmark_options = old.bookmark_options;
+    }
+    let bounded = |value: &str| value.encode_utf16().count() <= 4096 && !value.contains('\0');
+    if [
+        &profile.username,
+        &profile.start_path,
+        &profile.bucket,
+        &profile.region,
+    ]
+    .into_iter()
+    .any(|value| !bounded(value))
+        || [
+            profile.key_path.as_deref(),
+            profile.fingerprint.as_deref(),
+            profile.endpoint.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| !bounded(value))
+        || [&profile.share, &profile.domain]
+            .into_iter()
+            .any(|value| value.encode_utf16().count() > 255 || value.chars().any(char::is_control))
+    {
+        return Err("invalidName".into());
+    }
+    Ok(profile)
+}
+
+#[tauri::command]
+pub fn remote_bookmark_put(
+    app: AppHandle,
+    store: State<'_, Store>,
+    id: Option<String>,
+    name: String,
+    profile: ServerProfile,
+) -> Result<(), String> {
+    store.put_bookmark(id.as_deref(), bookmark_name(&name)?, profile)?;
+    let _ = app.emit("remote-bookmarks-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn remote_bookmark_move(
+    app: AppHandle,
+    store: State<'_, Store>,
+    source: String,
+    target: String,
+    after: bool,
+) -> Result<(), String> {
+    store.reorder_bookmark(&source, &target, after)?;
+    let _ = app.emit("remote-bookmarks-changed", ());
+    Ok(())
+}
+
 #[tauri::command]
 pub fn remote_bookmark_edit(
     app: AppHandle,
@@ -473,6 +787,55 @@ pub fn remote_bookmark_edit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_bookmark_edit_and_order_survive_database_migration() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let legacy = Connection::open(temp.path().join("remote.sqlite3"))?;
+        legacy.execute_batch("CREATE TABLE bookmarks (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, profile TEXT NOT NULL);")?;
+        for id in ["legacy-a", "legacy-b"] {
+            legacy.execute(
+                "INSERT INTO bookmarks VALUES (?1,?1,?2)",
+                params![id, json(&ServerProfile::default())?],
+            )?;
+        }
+        drop(legacy);
+        let store = Store::open(temp.path())?;
+        let original = store.bookmarks()?;
+        assert_eq!(
+            original.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(),
+            ["legacy-b", "legacy-a"]
+        );
+        let setup = |host: &str, start: &str| ServerProfile {
+            protocol: "sftp".into(),
+            host: host.into(),
+            port: 22,
+            username: "test".into(),
+            start_path: start.into(),
+            fingerprint: Some("SHA256:key".into()),
+            ..Default::default()
+        };
+        let result = |value: Result<(), String>| value.map_err(|error| anyhow!(error));
+        result(store.put_bookmark(None, "New", setup("SFTP.test", "/start/")))?;
+        let id = store.bookmarks()?[0].id.clone();
+        result(store.reorder_bookmark(&id, "legacy-a", true))?;
+        result(store.put_bookmark(Some(&id), "Updated", setup("other.test", "/new")))?;
+        assert!(store
+            .put_bookmark(Some(&id), "Invalid", setup("other.test", "/a/../b"))
+            .is_err());
+        drop(store);
+        let reopened = Store::open(temp.path())?;
+        let saved = reopened.bookmarks()?;
+        assert_eq!(
+            saved.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(),
+            ["legacy-b", "legacy-a", id.as_str()]
+        );
+        assert_eq!(saved[2].name, "Updated");
+        assert_eq!(saved[2].profile.start_path, "/new");
+        assert_eq!(saved[2].profile.host, "other.test");
+        assert!(saved[2].profile.fingerprint.is_none());
+        Ok(())
+    }
 
     #[test]
     fn interrupted_job_keeps_its_plan_progress_and_server_binding() -> Result<()> {
@@ -514,11 +877,11 @@ mod tests {
             store.progress(&job.id, 10)?;
             let _lease = store.try_lease()?.unwrap();
             let other = Store::open(temp.path())?;
-            assert_eq!(other.jobs(None)?[0].state, "running");
+            assert_eq!(other.jobs(|_| false)?[0].state, "running");
             job.id
         };
         let store = Store::open(temp.path())?;
-        let jobs = store.jobs(Some("server-b"))?;
+        let jobs = store.jobs(|key| key == "server-b")?;
         assert_eq!(jobs[0].state, "interrupted");
         assert_eq!((jobs[0].completed, jobs[0].current_bytes), (1, 10));
         assert!(!jobs[0].can_resume);

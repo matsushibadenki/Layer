@@ -102,25 +102,22 @@ export function remoteLibrary(invoke, t, onError) {
     timer = setInterval(update, 800);
   }
 
-  function editBookmark(bookmark, remove = false) {
+  function removeBookmark(bookmark) {
     if (editor.open) return;
-    const title = t(remove ? 'remoteBookmarkRemove' : 'rename');
+    const title = t('remoteBookmarkRemove');
     editor.innerHTML = windowBar({ title, titleId: 'remote-bookmark-title', closeLabel: t('close') }) +
-      '<div class="window-dialog-body"><form class="remote-bookmark-edit"><label><span></span><input name="name" maxlength="120" required></label>' +
+      '<div class="window-dialog-body"><form class="remote-bookmark-edit"><p></p>' +
       '<div class="dialog-actions"><button type="button" data-window-close></button><button type="submit"></button></div></form></div>';
     const form = editor.querySelector('form');
-    const input = form.elements.name;
-    form.querySelector('span').textContent = remove ? bookmark.name : t('name');
+    form.querySelector('p').textContent = bookmark.name;
     form.querySelector('[data-window-close]').textContent = t('cancel');
     const submit = form.querySelector('[type=submit]');
-    submit.textContent = t(remove ? 'remoteBookmarkRemove' : 'save');
-    input.value = bookmark.name;
-    input.hidden = remove;
+    submit.textContent = title;
     form.addEventListener('submit', async event => {
       event.preventDefault();
       submit.disabled = true;
       try {
-        await invoke('remote_bookmark_edit', { id: bookmark.id, name: remove ? null : input.value });
+        await invoke('remote_bookmark_edit', { id: bookmark.id, name: null });
         editor.close();
       } catch (error) {
         editor.close();
@@ -128,7 +125,6 @@ export function remoteLibrary(invoke, t, onError) {
       }
     });
     editor.showModal();
-    if (!remove) input.select();
   }
-  return { open, editBookmark, update };
+  return { open, removeBookmark, update };
 }

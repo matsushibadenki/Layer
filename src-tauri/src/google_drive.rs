@@ -438,6 +438,43 @@ impl GoogleDriveClient {
         self.account.identity.clone()
     }
 
+    pub(crate) fn email(&self) -> Option<&str> {
+        self.account.email.as_deref()
+    }
+
+    pub(crate) async fn resolve_bookmark_path(&self, path: &str) -> Result<String> {
+        let mut segments = path.split('/').filter(|segment| !segment.is_empty());
+        let Some(root) = segments.next() else {
+            return Ok("/".to_owned());
+        };
+        let mut resolved = format!("/{root}");
+        for part in segments {
+            resolved.push('/');
+            if drive_file_id_from_component(part).is_some() {
+                resolved.push_str(part);
+            } else if let Some((name, id)) = part
+                .rsplit_once('\u{1f}')
+                .filter(|(_, id)| valid_file_id(id))
+            {
+                resolved.push_str(&encode_drive_path_component(name, id));
+            } else {
+                resolved.pop();
+                let entries = self.list_dir(&resolved).await?;
+                let mut matches = entries.iter().filter(|entry| {
+                    entry.file_type == FileEntryType::Directory && entry.name == part
+                });
+                let component = matches
+                    .next()
+                    .and_then(|entry| entry.path_component.as_deref())
+                    .ok_or_else(|| anyhow!("pathMissing"))?;
+                ensure!(matches.next().is_none(), "remoteBookmarkDriveAmbiguous");
+                resolved.push('/');
+                resolved.push_str(component);
+            }
+        }
+        Ok(resolved)
+    }
+
     pub(crate) async fn find_transfer_item(
         &self,
         parent: &str,
@@ -897,6 +934,49 @@ pub fn drive_file_id_from_component(component: &str) -> Option<&str> {
         .rsplit_once('~')
         .map(|(_, id)| id)
         .filter(|id| valid_file_id(id))
+}
+
+pub(crate) fn portable_bookmark_path(
+    path: &str,
+    kind: Option<&str>,
+    id: Option<&str>,
+) -> Result<String> {
+    let scope = match kind.unwrap_or("myDrive") {
+        "myDrive" => "/my-drive".to_owned(),
+        "sharedWithMe" => "/shared-with-me".to_owned(),
+        "sharedDrive" => {
+            let id = id
+                .filter(|id| valid_file_id(id))
+                .ok_or_else(|| anyhow!("invalidPath"))?;
+            format!("/shared-drives/{}", encode_drive_path_component(id, id))
+        }
+        _ => bail!("invalidPath"),
+    };
+    Ok(format!("{scope}{}", path.trim_end_matches('/')))
+}
+
+pub(crate) fn split_bookmark_path(path: &str) -> (String, Option<String>, Option<String>) {
+    let path = path.trim_start_matches('/');
+    let (root, tail) = path.split_once('/').unwrap_or((path, ""));
+    let (tail, kind, id) = match root {
+        "my-drive" => (tail, Some("myDrive"), None),
+        "shared-with-me" => (tail, Some("sharedWithMe"), None),
+        "shared-drives" => {
+            let (drive, tail) = tail.split_once('/').unwrap_or((tail, ""));
+            (
+                tail,
+                Some("sharedDrive"),
+                drive_file_id_from_component(drive),
+            )
+        }
+        _ => (path, None, None),
+    };
+    let kind = kind.filter(|kind| *kind != "sharedDrive" || id.is_some());
+    (
+        format!("/{tail}"),
+        kind.map(str::to_owned),
+        id.map(str::to_owned),
+    )
 }
 
 pub fn display_path(path: &str) -> Vec<String> {

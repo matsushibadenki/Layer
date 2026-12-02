@@ -23,6 +23,7 @@ mod windows;
 mod ftp_client;
 mod remote;
 mod remote_jobs;
+mod remote_bookmark_file;
 mod remote_store;
 mod remote_transfer;
 mod s3_client;
@@ -59,8 +60,12 @@ struct Column {
 
 #[derive(Serialize)]
 struct Snapshot {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    tab_id: String,
     path: String,
     media: media::Media,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_volume_name: Option<&'static str>,
     entries: Vec<Entry>,
     columns: Vec<Column>,
     crumbs: Vec<(String, String)>,
@@ -312,8 +317,10 @@ impl Document {
             }
         }
         Snapshot {
+            tab_id: String::new(),
             path: path.to_string_lossy().into_owned(),
             media: self.media,
+            root_volume_name: media::root_volume_name(),
             crumbs,
             columns,
             entries: self.entries.clone(),
@@ -367,6 +374,7 @@ async fn snapshot(app: AppHandle, window: tauri::WebviewWindow) -> Result<Snapsh
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -378,10 +386,12 @@ async fn dispatch(
     action: String,
     value: Option<String>,
     targets: Option<Vec<String>>,
+    tab_id: Option<String>,
 ) -> Result<Snapshot, String> {
     run(
         app,
         windows::owner(window.label()).to_owned(),
+        tab_id,
         Some(action),
         value,
         targets,
@@ -392,15 +402,19 @@ async fn dispatch(
 async fn run(
     app: AppHandle,
     owner: String,
+    tab_id: Option<String>,
     action: Option<String>,
     value: Option<String>,
     targets: Option<Vec<String>>,
 ) -> Result<Snapshot, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let browsers = app.state::<windows::Browsers>();
-        let state = browsers.get(&owner)?;
+        let (tab, state) = browsers.tab(&owner, tab_id.as_deref())?;
         let inspector = format!("inspector-{owner}");
         let action = action.as_deref().unwrap_or("snapshot");
+        if matches!(action, "float" | "dock") && !browsers.is_active(&owner, &tab) {
+            return Err("missing".into());
+        }
         // Window creation can invoke callbacks. Keep the document unlocked here.
         if action == "float" {
             if let Some(window) = app.get_webview_window(&inspector) {
@@ -717,7 +731,7 @@ async fn run(
             _ => return Err("unsupported".into()),
         }
         // Register before rescanning to close the gap between navigation and subscription.
-        if document.update_watch(&app, &owner) {
+        if browsers.is_active(&owner, &tab) && document.update_watch(&app, &owner) {
             document.refresh_watched()?;
         }
         if document.mode == "viewer"
@@ -737,9 +751,12 @@ async fn run(
             }
         }
         let mut snapshot = document.snapshot();
+        snapshot.tab_id = tab;
         snapshot.transfer_error = transfer_error;
         if action != "snapshot" {
-            windows::emit(&app, &owner, &snapshot)?;
+            if browsers.is_active(&owner, &snapshot.tab_id) {
+                windows::emit(&app, &owner, &snapshot)?;
+            }
             if ["copy", "cut", "paste", "dropFiles"].contains(&action) {
                 let _ = app.emit("clipboard-count", snapshot.clipboard_count);
             }
@@ -839,6 +856,7 @@ fn main() {
         .register_asynchronous_uri_scheme_protocol("layerfont", fonts::serve)
         .manage(windows::Browsers::new(path))
         .manage(remote::RemoteState::default())
+        .manage(preferences::BrowserOrigin::default())
         .manage(google_drive::GoogleState::default())
         .manage(viewer::Streams::default())
         .manage(ai::AiState::default())
@@ -850,6 +868,10 @@ fn main() {
             item_actions::open_with,
             item_actions::share_items,
             windows::new_file_window,
+            windows::new_file_tab,
+            windows::file_tab_bar_visibility,
+            windows::activate_file_tab,
+            windows::close_file_tab,
             windows::open_ai_window,
             windows::begin_file_drag,
             viewer::viewer_media,
@@ -859,6 +881,7 @@ fn main() {
             launcher::launcher_state,
             launcher::save_layout,
             launcher::save_toolbar,
+            launcher::move_sidebar_place,
             launcher::set_launcher_home,
             launcher::add_shortcut,
             launcher::edit_launcher,
@@ -876,6 +899,10 @@ fn main() {
             remote_store::remote_bookmark_get,
             remote_store::remote_bookmark_save,
             remote_store::remote_bookmark_edit,
+            remote_store::remote_bookmark_put,
+            remote_store::remote_bookmark_move,
+            remote_bookmark_file::remote_bookmark_import,
+            remote_bookmark_file::remote_bookmark_export,
             remote::remote_use_bookmark,
             ssh_keys::ssh_keys_list,
             remote::disconnect_remote,
