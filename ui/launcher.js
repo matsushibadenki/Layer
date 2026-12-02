@@ -84,5 +84,5 @@ export function createLauncher({ invoke, demo, label, attr, render, navigate }) 
       return folders.some(folder => item.path === folder || parent === folder || parent === folder + '/' || parent === folder + '\\');
     });
   }
-  return { load, affectsPins, bar, handle, dismiss, setHome, home: () => state.home, layout: () => state.layout, toolbar: () => state.toolbar, sidebarOrder: () => state.sidebar_order || {}, visible: () => state.visible };
+  return { load, affectsPins, bar, handle, dismiss, setHome, home: () => state.home, layout: () => state.layout, toolbar: () => state.toolbar, sidebarOrder: () => state.sidebar_order || {}, collapsedGroups: () => state.sidebar_collapsed, visible: () => state.visible };
 }

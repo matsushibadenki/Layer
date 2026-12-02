@@ -272,6 +272,12 @@ pub(crate) fn checked_path(path: &str) -> Result<&str, String> {
 }
 
 async fn listing(session: &mut Session, path: &str) -> Result<Listing, String> {
+    let result = read_listing(session, path).await?;
+    session.last_listing = Some(result.clone());
+    Ok(result)
+}
+
+async fn read_listing(session: &mut Session, path: &str) -> Result<Listing, String> {
     let mut entries = bounded(session.client.list(path)).await?;
     entries.retain(|entry| !entry.name.is_empty() && !matches!(entry.name.as_str(), "." | ".."));
     entries.sort_by_cached_key(|entry| {
@@ -280,7 +286,7 @@ async fn listing(session: &mut Session, path: &str) -> Result<Listing, String> {
             entry.name.to_lowercase(),
         )
     });
-    let result = Listing {
+    Ok(Listing {
         session_id: session.id.clone(),
         can_upload: match &session.client {
             Client::GoogleDrive(client) => client.can_upload(path),
@@ -291,9 +297,7 @@ async fn listing(session: &mut Session, path: &str) -> Result<Listing, String> {
         entries,
         google_path: matches!(session.client, Client::GoogleDrive(_))
             .then(|| google_drive::display_path(path)),
-    };
-    session.last_listing = Some(result.clone());
-    Ok(result)
+    })
 }
 
 #[tauri::command]
@@ -507,13 +511,19 @@ pub async fn browse_remote(
     state: State<'_, RemoteState>,
     path: String,
     session_id: Option<String>,
+    remember: Option<bool>,
 ) -> Result<Listing, String> {
     let connection = state
         .session(session_id.as_deref())
         .await
         .ok_or("remoteDisconnected")?;
     let mut session = connection.state.lock().await;
-    listing(&mut session, checked_path(&path)?).await
+    let path = checked_path(&path)?;
+    if remember.unwrap_or(true) {
+        listing(&mut session, path).await
+    } else {
+        read_listing(&mut session, path).await
+    }
 }
 
 #[tauri::command]

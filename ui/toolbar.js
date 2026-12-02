@@ -1,7 +1,7 @@
 import { icon } from './icons.js';
 import { windowBar } from './window-bar.js';
 
-const defaults = ['launcher', 'favorites', 'back', 'forward', 'grid', 'list', 'columns', 'viewer', 'viewerGrid', 'flex', 'newWindow', 'toggleTabs', 'inspector', 'server', 'ai', 'settings', 'search'];
+const defaults = ['launcher', 'favorites', 'back', 'forward', 'grid', 'list', 'columns', 'viewer', 'viewerGrid', 'folderTree', 'flex', 'newWindow', 'toggleTabs', 'inspector', 'server', 'ai', 'settings', 'search'];
 const glyphs = { launcher: 'rail', favorites: 'sidebar', flex: 'expand', space: 'space', server: 'network' };
 export function toolbarEditor({ invoke, demo, label, render, notify }) {
   const sheet = document.querySelector('#toolbar-editor');
@@ -18,6 +18,10 @@ export function toolbarEditor({ invoke, demo, label, render, notify }) {
       }
       if (!stored?.version && Array.isArray(saved) && saved.includes('viewer') && !saved.includes('viewerGrid')) {
         saved.splice(saved.indexOf('viewer') + 1, 0, 'viewerGrid');
+      }
+      if ((stored?.version ?? 0) < 3 && Array.isArray(saved) && saved.length < 40 &&
+          saved.includes('viewerGrid') && !saved.includes('folderTree')) {
+        saved.splice(saved.indexOf('viewerGrid') + 1, 0, 'folderTree');
       }
     } catch {}
     items = Array.isArray(saved) ? saved.filter(key => choices.includes(key)) : [...defaultItems];
@@ -63,7 +67,7 @@ export function toolbarEditor({ invoke, demo, label, render, notify }) {
     if (edit === 'reset') { draft = [...defaultItems]; selected = -1; }
     if (edit === 'save') {
       try {
-        if (demo) localStorage.setItem('layer-demo-toolbar', JSON.stringify({ version: 2, items: draft }));
+        if (demo) localStorage.setItem('layer-demo-toolbar', JSON.stringify({ version: 3, items: draft }));
         else await invoke('save_toolbar', { items: draft });
         items = [...draft];
         sheet.close();

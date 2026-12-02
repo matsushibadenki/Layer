@@ -29,6 +29,8 @@ const contextLabels = {
   remoteQueueState_completed: ['Completed', '完了', '已完成'],
   remoteQueueState_interrupted: ['Interrupted', '中断', '已中断'],
   remoteQueueState_failed: ['Failed', '失敗', '失败'],
+  folderTree: ['Folder Tree', 'ツリービュー', '文件夹树'],
+  folderTreeWidth: ['Folder Tree Width', 'ツリービューの幅', '文件夹树宽度'],
   fileTabs: ['File Tabs', 'ファイルタブ', '文件标签页'],
   toggleTabs: ['Toggle Tab Bar', 'タブバーの表示切り替え', '切换标签栏显示'],
   newTab: ['New Tab', '新しいタブ', '新建标签页'],

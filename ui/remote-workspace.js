@@ -113,6 +113,17 @@ export function remoteWorkspace(invoke, t, redraw, notify) {
   function folderPath(item) {
     return item?.valid && item.kind === 'folder' ? (current.path === '/' ? '' : current.path) + '/' + item.component : null;
   }
+  function treeChildren(listing = current) {
+    const prefix = listing.path === '/' ? '' : listing.path;
+    return listing.entries.flatMap(entry => {
+      const component = entry.path_component ?? entry.name;
+      if (entry.file_type !== 'Directory' || !validComponent(component)) return [];
+      return [{ path: prefix + '/' + component, name: displayName(entry.name, Boolean(listing.google_path) && !prefix) }];
+    });
+  }
+  async function treeFolders(path) {
+    return treeChildren(await invoke('browse_remote', { path, sessionId: current.session_id, remember: false }));
+  }
   function open(item) {
     if (!canOpen(item)) return;
     if (item.kind === 'folder') {
@@ -129,7 +140,7 @@ export function remoteWorkspace(invoke, t, redraw, notify) {
     get location() { return current; },
     get canBack() { return showing && cursor > 0; },
     get canForward() { return showing && cursor + 1 < history.length; },
-    enter, clear, browse, refresh, step, canOpen, canDownload, open, download, folderPath, crumbs,
+    enter, clear, browse, refresh, step, canOpen, canDownload, open, download, folderPath, crumbs, treeChildren, treeFolders,
     select(id) { selected = entries.find(item => item.path === id); },
     getEntry(id) { return localized(entries.find(item => item.path === id)); },
     setMode(next) { mode = next; redraw(false); },

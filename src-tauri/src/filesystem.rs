@@ -150,6 +150,59 @@ pub fn list(path: &Path) -> Result<Vec<Entry>, String> {
     Ok(items)
 }
 
+#[derive(Serialize)]
+pub struct TreeFolder {
+    path: String,
+    name: String,
+    hidden: bool,
+}
+
+fn tree_folders(path: &Path) -> Result<Vec<TreeFolder>, String> {
+    if !path.is_absolute() {
+        return Err("invalidPath".into());
+    }
+    let folders = fs::read_dir(path)
+        .map_err(error)?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            // Inspect only direct children. In particular, avoid probing linked
+            // paths or the contents of protected folders in a parent listing.
+            if !entry.file_type().ok()?.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().into_string().ok()?;
+            let hidden = name.starts_with('.');
+            #[cfg(windows)]
+            let hidden = {
+                use std::os::windows::fs::MetadataExt;
+                hidden
+                    || entry
+                        .metadata()
+                        .is_ok_and(|metadata| metadata.file_attributes() & 2 != 0)
+            };
+            Some(TreeFolder {
+                path: path.into_os_string().into_string().ok()?,
+                name,
+                hidden,
+            })
+        })
+        .collect();
+    Ok(folders)
+}
+
+#[tauri::command]
+pub async fn list_tree_folders(
+    window: tauri::WebviewWindow,
+    browsers: tauri::State<'_, crate::windows::Browsers>,
+    path: String,
+) -> Result<Vec<TreeFolder>, String> {
+    browsers.get(window.label())?;
+    tauri::async_runtime::spawn_blocking(move || tree_folders(Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 pub fn destination(parent: &Path, name: &str) -> Result<PathBuf, String> {
     #[cfg(windows)]
     if !crate::local_path::valid_windows_name(name) {
@@ -208,6 +261,25 @@ pub(crate) fn rename_exclusive(source: &Path, target: &Path) -> std::io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_lists_only_immediate_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("folder/subfolder")).unwrap();
+        std::fs::create_dir(dir.path().join(".hidden")).unwrap();
+        std::fs::write(dir.path().join("file.txt"), "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("folder"), dir.path().join("link")).unwrap();
+
+        let mut folders = super::tree_folders(dir.path()).unwrap();
+        folders.sort_by(|left, right| left.name.cmp(&right.name));
+        let names: Vec<_> = folders
+            .iter()
+            .map(|folder| (folder.name.as_str(), folder.hidden))
+            .collect();
+        assert_eq!(names, [(".hidden", true), ("folder", false)]);
+        assert_eq!(folders[1].path, dir.path().join("folder").to_str().unwrap());
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

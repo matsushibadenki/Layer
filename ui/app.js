@@ -3,6 +3,7 @@ import { toolbarEditor } from './toolbar.js';
 import { installFileDrag } from './file-drag.js';
 import { installSidebarOrder } from './sidebar-order.js';
 import { closeContextMenu, showContextMenu } from './context-menu.js';
+import { createFolderTree } from './folder-tree.js';
 import { layoutControls, listFields, sizeControls } from './layout.js';
 import { createLauncher } from './launcher.js';
 import { labels } from './labels.js';
@@ -39,10 +40,12 @@ let preferences = { theme: 'system', language: 'system', font: 'system', fontSiz
 let sidebarOpen = false;
 let serverBookmarks = [];
 let sidebarOrder = {};
+let collapsedSidebarGroups = new Set();
 let bookmarkFileBusy = false;
 let remoteInfoVisible = true;
 let desktopSidebar = true;
 let tabBarVisible = true;
+let treeVisible = false;
 let pathDraft = null;
 let menuOpen = false;
 let sort = { field: 'name', asc: true };
@@ -186,26 +189,61 @@ function placeButton(place, group) {
   return '<button class="place"' + orderAttributes(group, place.label) + ' ' + action('navigate', place.path) + (!remoteFiles.active && place.path === documentState.path ? ' aria-current="location"' : '') +
     ' title="' + attr(place.path) + '">' + icon(({ documents: 'file', workspace: 'folder' })[place.label] || place.label) + '<span>' + escape(placeTitle(place.path, folderTitle(place.path))) + '</span></button>';
 }
+function sidebarGroup(key, text, items, tools = '') {
+  const id = 'sidebar-group-' + key;
+  const closed = collapsedSidebarGroups.has(key);
+  const title = label(text);
+  return '<div class="group-title"><h2><button type="button" class="group-toggle" ' +
+    action('toggleSidebarGroup', key) + ' aria-controls="' + id + '" aria-expanded="' + !closed + '" title="' + title + '">' +
+    '<span>' + title + '</span>' + icon('chevron') + '</button></h2>' + tools + '</div>' +
+    '<div id="' + id + '"' + (closed ? ' hidden' : '') + '>' + items + '</div>';
+}
+function applySidebarGroups(groups) {
+  collapsedSidebarGroups = new Set(groups);
+  for (const toggle of app.querySelectorAll('.sidebar .group-toggle')) {
+    const closed = collapsedSidebarGroups.has(toggle.dataset.value);
+    const group = document.getElementById(toggle.getAttribute('aria-controls'));
+    if (closed && group.contains(document.activeElement)) toggle.focus({ preventScroll: true });
+    group.hidden = closed;
+    toggle.setAttribute('aria-expanded', String(!closed));
+  }
+}
+async function toggleSidebarGroup(key) {
+  if (tauri) {
+    await invoke('toggle_sidebar_group', { group: key });
+  } else {
+    const groups = [...collapsedSidebarGroups];
+    applySidebarGroups(collapsedSidebarGroups.has(key) ? groups.filter(group => group !== key) : [...groups, key]);
+  }
+}
 function side() {
   const places = documentState.places;
+  const isLocation = place => ['root', 'workspace'].includes(place.label);
+  const favorites = orderedPlaces('favorites', places.filter(place => !isLocation(place)))
+    .map(place => placeButton(place, 'favorites')).join('');
+  const locations = orderedPlaces('locations', places.filter(isLocation))
+    .map(place => placeButton(place, 'locations')).join('');
   return '<aside class="sidebar" data-desktop="' + desktopSidebar + '" data-open="' + sidebarOpen + '">' +
-    '<nav aria-label="' + label('favorites') + '"><div class="group-title">' + label('favorites') + '</div>' +
-    orderedPlaces('favorites', places.filter(p => !['root', 'workspace'].includes(p.label))).map(place => placeButton(place, 'favorites')).join('') +
-    '<div class="group-title">' + label('locations') + '</div>' +
-    orderedPlaces('locations', places.filter(p => ['root', 'workspace'].includes(p.label))).map(place => placeButton(place, 'locations')).join('') +
-    (tauri ? '<div class="group-title bookmark-heading"><span title="' + label('remoteBookmarks') + '">' + label('remoteBookmarks') +
-      '</span><div class="bookmark-tools">' +
-      button('remoteBookmarkImport', 'fileImport', { disabled: bookmarkFileBusy }) +
-      button('remoteBookmarkExport', 'fileExport', { disabled: bookmarkFileBusy || !serverBookmarks.length }) + '</div></div>' +
-      serverBookmarks.map(bookmark => '<button class="place"' + orderAttributes('server', bookmark.id) +
-        ' ' + action('serverBookmark', bookmark.id) + ' title="' + attr(bookmark.name) + '">' +
-        icon('network') + '<span>' + escape(bookmark.name) + '</span></button>').join('') +
-      '<button class="place" ' + action('remoteBookmarkRegister') + ' title="' + label('remoteBookmarkRegister') + '">' +
-        icon('plus') + '<span>' + label('remoteBookmarkRegister') + '</span></button>' +
-      '<button class="place" ' + action('remote') + (remoteFiles.active ? ' aria-current="location"' : '') + '>' +
-        icon('network') + '<span>' + (remoteFiles.active ? escape(remoteFiles.location.server) : label('server')) + '</span></button>' +
-      '<button class="place" ' + action('transferQueue') + '>' + icon('transferQueue') + '<span>' + label('remoteQueue') + '</span></button>' : '') +
+    '<nav aria-label="' + label('favorites') + '">' +
+    sidebarGroup('favorites', 'favorites', favorites) +
+    sidebarGroup('locations', 'locations', locations) +
+    (tauri ? serverSidebarGroup() : '') +
     '</nav>' + layout.separator('sidebar', label('sidebarWidth')) + '</aside>';
+}
+function serverSidebarGroup() {
+  const tools = '<div class="bookmark-tools">' +
+    button('remoteBookmarkImport', 'fileImport', { disabled: bookmarkFileBusy }) +
+    button('remoteBookmarkExport', 'fileExport', { disabled: bookmarkFileBusy || !serverBookmarks.length }) + '</div>';
+  const bookmarks = serverBookmarks.map(bookmark => '<button class="place"' + orderAttributes('server', bookmark.id) +
+    ' ' + action('serverBookmark', bookmark.id) + ' title="' + attr(bookmark.name) + '">' +
+    icon('network') + '<span>' + escape(bookmark.name) + '</span></button>').join('');
+  const commands =
+    '<button class="place" ' + action('remoteBookmarkRegister') + ' title="' + label('remoteBookmarkRegister') + '">' +
+    icon('plus') + '<span>' + label('remoteBookmarkRegister') + '</span></button>' +
+    '<button class="place" ' + action('remote') + (remoteFiles.active ? ' aria-current="location"' : '') + '>' +
+    icon('network') + '<span>' + (remoteFiles.active ? escape(remoteFiles.location.server) : label('server')) + '</span></button>' +
+    '<button class="place" ' + action('transferQueue') + '>' + icon('transferQueue') + '<span>' + label('remoteQueue') + '</span></button>';
+  return sidebarGroup('server', 'remoteBookmarks', bookmarks + commands, tools);
 }
 function crumbs() {
   if (pathDraft !== null) return '<nav class="crumbs" aria-label="' + label('location') + '"><form class="address-line"><input id="path-input" aria-label="' + label('editPath') + '" value="' + attr(pathDraft) + '" autocomplete="off" autocapitalize="off" spellcheck="false"></form></nav>';
@@ -362,6 +400,21 @@ function revealActiveTab({ focus = true } = {}) {
     else if (tab.right > viewport.right) strip.scrollLeft += Math.ceil(tab.right - viewport.right);
   }
   if (focus) selected.focus({ preventScroll: true });
+}
+function toggleTree() {
+  return queueTab(async () => {
+    treeVisible = demo ? !treeVisible : await invoke('folder_tree_visibility', { toggle: true });
+    const toggle = app.querySelector('[data-action=folderTree]');
+    toggle?.setAttribute('aria-pressed', String(treeVisible));
+    if (treeVisible) {
+      updateFolderTree();
+      toggle?.setAttribute('aria-controls', 'folder-tree');
+    } else {
+      folderTree.close();
+      toggle?.removeAttribute('aria-controls');
+    }
+    layout.observe();
+  });
 }
 function toggleTabBar() {
   return queueTab(async () => {
@@ -556,6 +609,25 @@ function openAiWindow() {
   else invoke('open_ai_window').catch(notify);
 }
 const layout = layoutControls(app, invoke, demo, notify);
+const folderTree = createFolderTree({
+  label, attr, separator: layout.separator,
+  navigate: path => remoteFiles.active ? browseServer(path) : openLocal(path)
+});
+function updateFolderTree(focus = false) {
+  if (!treeVisible) return;
+  const remote = remoteFiles.active ? remoteFiles : null;
+  folderTree.update(app.querySelector('.file-browser'), activeTab, {
+    source: remote?.location.session_id ?? 'local',
+    crumbs: currentCrumbs(),
+    children: remote ? remote.treeChildren() : documentState.entries.filter(item => item.kind === 'folder'),
+    title: remote ? (_, name) => name : hierarchyName,
+    glyph: remote ? 'network' : 'root',
+    hidden: Boolean(remote) || documentState.hidden,
+    language: locale(),
+    text: t,
+    load: remote ? remote.treeFolders : path => invoke('list_tree_folders', { path })
+  }, focus);
+}
 const launcher = createLauncher({ invoke, demo, label, attr, render, navigate: openLocal });
 const barEditor = toolbarEditor({ invoke, demo, label, render, notify });
 function toolbar() {
@@ -567,6 +639,7 @@ function toolbar() {
     inspector: button('inspector', 'inspector', { pressed: remoteFiles.active ? remoteInfoVisible : documentState.inspector !== 'closed' }),
     server: button('server', 'network', { name: remoteFiles.active ? 'remoteServerSettings' : 'remote' }), ai: button('ai'), settings: button('settings'), newWindow: button('newWindow'),
     toggleTabs: button('toggleTabs', 'toggleTabs', { pressed: tabBarVisible, controls: 'file-tabs' }),
+    folderTree: button('folderTree', 'folderTree', { pressed: treeVisible, controls: treeVisible ? 'folder-tree' : undefined }),
     flex: '<span class="toolbar-flex"></span>', space: '<span class="toolbar-space"></span>',
     search: '<label class="search">' + icon('search') + '<input id="search" type="search" spellcheck="false" autocomplete="off" aria-label="' +
       label('search') + '" placeholder="' + label('search') + '" value="' + attr(query) + '"></label>'
@@ -575,12 +648,14 @@ function toolbar() {
     controls[mode] = button(mode, mode, { name: 'mode', value: mode, pressed: displayMode() === mode,
       disabled: remoteFiles.active && !['grid', 'list'].includes(mode) });
   }
-  const keys = barEditor.keys();
-  const tools = keys.map(key => controls[key]);
-  const newWindow = keys.indexOf('newWindow');
-  if (newWindow >= 0 && keys[newWindow + 1] === 'toggleTabs') {
-    tools.splice(newWindow, 2, '<span class="toolbar-window-tools">' + tools[newWindow] + tools[newWindow + 1] + '</span>');
-  }
+  const pairs = { viewerGrid: 'folderTree', newWindow: 'toggleTabs' };
+  const tools = barEditor.keys().flatMap((key, index, keys) => {
+    if (pairs[keys[index - 1]] === key) return [];
+    const next = pairs[key];
+    return next && keys[index + 1] === next
+      ? ['<span class="toolbar-pair">' + controls[key] + controls[next] + '</span>']
+      : [controls[key]];
+  });
   return '<header class="toolbar"' + (tauri ? ' data-tauri-drag-region="deep"' : '') + '>' + tools.join('') + '</header>';
 }
 function openFileWindow() {
@@ -1012,11 +1087,12 @@ function render(selectionOnly = false, preserveScroll = true, preserveFocus = tr
   const revealTile = viewerClass && (!preserveScroll || !previousListing?.classList.contains(viewerClass));
   const controls = '<div class="file-actions">' + fileActions() + '</div>';
   const titlebar = fileWindowChrome ? desktopBar(escape(currentTitle()), undefined, attr(currentPath())) : '';
-  app.innerHTML = titlebar + '<div class="file-window">' + launcher.bar(remoteFiles.active ? null : documentState.path) + '<div class="file-content">' + toolbar() + tabBar() + '<div class="workspace">' + side() + '<main id="file-tab-panel"><div class="folder-heading">' + directoryHeading() + controls + '</div>' + listing(items) + '</main>' +
+  app.innerHTML = titlebar + '<div class="file-window">' + launcher.bar(remoteFiles.active ? null : documentState.path) + '<div class="file-content">' + toolbar() + tabBar() + '<div class="workspace">' + side() + '<main id="file-tab-panel"><div class="file-browser"><div class="file-detail"><div class="folder-heading">' + directoryHeading() + controls + '</div>' + listing(items) + '</div></div></main>' +
     ((remoteFiles.active ? remoteInfoVisible : documentState.inspector === 'docked') ? inspector() : '') + '</div>' + crumbs() + '<footer class="status">' + status(items) + '</footer></div></div>';
   const strip = app.querySelector('.file-tab-strip');
   if (strip && tabScroll !== undefined) strip.scrollLeft = tabScroll;
   if (active?.matches('.file-tab-select')) app.querySelector('.file-tab-select[aria-selected=true]')?.focus({ preventScroll: true });
+  updateFolderTree(Boolean(active?.matches('.tree-row')));
   layout.observe();
   loadViewerMedia(app.querySelector('.viewer'), invoke);
   refreshThumbnails(app);
@@ -1026,6 +1102,9 @@ function render(selectionOnly = false, preserveScroll = true, preserveFocus = tr
   if (revealTile) app.querySelector('.viewer-tile[aria-pressed=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   if (focused) app.querySelector(focused)?.focus();
   if (active?.dataset.orderGroup) sidebarRow(active.dataset.orderGroup, active.dataset.orderId)?.focus({ preventScroll: true });
+  if (active?.matches('.group-toggle')) {
+    app.querySelector('.group-toggle[data-value="' + active.dataset.value + '"]')?.focus({ preventScroll: true });
+  }
   if (caret) app.querySelector(focused)?.setSelectionRange(...caret);
   if (active?.classList.contains('entry')) {
     [...app.querySelectorAll('.entry')].find(element =>
@@ -1046,6 +1125,7 @@ function renderFolderUpdate() {
   if (documentState.mode !== 'viewer') updateListing(items);
   const updated = app.querySelector('.entries');
   if (documentState.mode !== 'viewer') restoreListingScroll(updated, scroll);
+  updateFolderTree();
   if (focused) [...updated.querySelectorAll('.entry')].find(entry =>
     entry.dataset.action === focused.dataset.action && entry.dataset.value === focused.dataset.value)?.focus({preventScroll: true});
   syncSelection(items);
@@ -1263,6 +1343,7 @@ app.addEventListener('click', event => {
     if (name === 'customToolbar') barEditor.open(); else openFileWindow();
     return;
   }
+  if (name === 'toggleSidebarGroup') { toggleSidebarGroup(value).catch(notify); return; }
   if (name === 'toggleRail') { launcher.handle(name).catch(notify); return; }
   if (name === 'chooseHome' || name === 'resetHome') { launcher.setHome(null, name === 'chooseHome').catch(notify); return; }
   if (name === 'retryFont') { applyTypography(preferences, locale(), true); return; }
@@ -1271,6 +1352,7 @@ app.addEventListener('click', event => {
   if (name === 'viewerStep') { send('select', value); return; }
   if (name === 'remote') { showServer().catch(notify); return; }
   if (name === 'toggleTabs') { toggleTabBar(); return; }
+  if (name === 'folderTree') { toggleTree(); return; }
   if (name === 'newTab') { duplicateTab(); return; }
   if (name === 'selectTab') { selectTab(value); return; }
   if (name === 'closeTab') { closeTab(value); return; }
@@ -1605,7 +1687,10 @@ if (!isPreferences && !isAiWindow) try {
       }
     });
     if (!floating) {
-      tabBarVisible = await invoke('file_tab_bar_visibility', { toggle: false });
+      [tabBarVisible, treeVisible] = await Promise.all([
+        invoke('file_tab_bar_visibility', { toggle: false }),
+        invoke('folder_tree_visibility', { toggle: false })
+      ]);
       await tauri.event.listen('remote-bookmarks-changed', () => reloadServerBookmarks().catch(notify));
       await tauri.event.listen('remote-session-changed', ({payload}) => {
         if (payload?.connected === false) sessionEnded(payload.session_id);
@@ -1624,12 +1709,14 @@ if (!isPreferences && !isAiWindow) try {
       await listenForFolderUpdates(owner);
       installFileDrag(app, invoke, send, () => remoteFiles.active ? null : documentState, notify);
       installSidebarOrder(app, moveSidebarItem, notify);
+      await tauri.event.listen('sidebar-groups-change', ({ payload }) => applySidebarGroups(payload));
       await tauri.event.listen('sidebar-order-change', ({ payload }) => {
         sidebarOrder = payload;
         if (documentState) render();
       });
       await tauri.event.listen('files-changed', ({payload: [source, folders]}) => {
         if (!documentState) return;
+        folderTree.invalidate(folders);
         if (source !== owner && (folders.includes(documentState.path) ||
             documentState.columns.some(column => folders.includes(column.path)) ||
             documentState.entries.some(entry => entry.kind === 'folder' && folders.includes(entry.path)))) send('refresh');
@@ -1645,6 +1732,7 @@ if (!isPreferences && !isAiWindow) try {
   barEditor.load(launcher.toolbar());
   layout.load(launcher.layout());
   sidebarOrder = launcher.sidebarOrder();
+  collapsedSidebarGroups = new Set(launcher.collapsedGroups());
   documentState = demo && params.has('folder') ? await invoke('dispatch', { action: 'go', value: params.get('folder') }) : await invoke('snapshot');
   activeTab.document = documentState;
   if (documentState.tab_id) activeTab.id = documentState.tab_id;

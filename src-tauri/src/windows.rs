@@ -14,6 +14,7 @@ const FIRST_TAB: &str = "0";
 struct BrowserTabs {
     active: String,
     tab_bar_visible: bool,
+    folder_tree_visible: bool,
     documents: HashMap<String, Doc>,
 }
 
@@ -23,6 +24,7 @@ impl BrowserTabs {
         Self {
             active: id.clone(),
             tab_bar_visible: true,
+            folder_tree_visible: false,
             documents: HashMap::from([(id, Arc::new(Mutex::new(document)))]),
         }
     }
@@ -152,6 +154,20 @@ pub fn file_tab_bar_visibility(
         browser.tab_bar_visible = !browser.tab_bar_visible;
     }
     Ok(browser.tab_bar_visible)
+}
+
+#[tauri::command]
+pub fn folder_tree_visibility(
+    window: WebviewWindow,
+    browsers: tauri::State<'_, Browsers>,
+    toggle: bool,
+) -> Result<bool, String> {
+    let mut registry = browsers.documents.lock().map_err(|e| e.to_string())?;
+    let browser = registry.get_mut(window.label()).ok_or("missing")?;
+    if toggle {
+        browser.folder_tree_visible = !browser.folder_tree_visible;
+    }
+    Ok(browser.folder_tree_visible)
 }
 
 #[tauri::command]

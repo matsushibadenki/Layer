@@ -28,7 +28,8 @@ let mode = 'list';
 let hidden = false;
 let inspector = 'docked';
 
-export async function demoInvoke(command, { action, value, targets } = {}) {
+export async function demoInvoke(command, { action, value, targets, path: folder } = {}) {
+  if (command === 'list_tree_folders') return entries(folder).filter(item => item.kind === 'folder');
   if (command === 'viewer_media' || command === 'viewer_thumbnail') throw 'viewerUnavailable';
   const current = history[index];
   if (action === 'navigate' || action === 'open' || action === 'go') {

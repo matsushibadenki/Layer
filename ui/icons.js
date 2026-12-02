@@ -3,6 +3,7 @@ export { folderIcon, colorLabels } from './folder-icons.js';
 
 const paths = {
   newWindow: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 9h18m-9 2v6m-3-3h6"/>',
+  folderTree: '<path d="M5 5v13h5M5 9h5m5-3h5v5h-8V5h3zm0 9h5v5h-8v-6h3z"/><circle cx="5" cy="4" r="1"/>',
   toggleTabs: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18M9 5v5m6-5v5"/>',
   expand: '<path d="M3 12h18M7 8l-4 4 4 4m10-8 4 4-4 4"/>',
   space: '<path d="M4 7v10m16-10v10M8 12h8"/>',

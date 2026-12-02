@@ -1,10 +1,10 @@
-const defaults = { sidebar: null, inspector: null, columns: [], listWidths: [null, null, null], iconSize: 39, viewerThumbSize: 164, viewerStripSize: 110 };
+const defaults = { sidebar: null, inspector: null, tree: null, columns: [], listWidths: [null, null, null], iconSize: 39, viewerThumbSize: 164, viewerStripSize: 110 };
 export const sizeControls = {
   grid: { id: 'icon-size', field: 'iconSize', css: '--grid-icon', min: 24, max: 128 },
   viewer: { id: 'viewer-strip-size', field: 'viewerStripSize', css: '--viewer-strip-size', min: 64, max: 184 },
   viewerGrid: { id: 'viewer-size', field: 'viewerThumbSize', css: '--viewer-thumb-size', min: 72, max: 320 }
 };
-const bounds = { sidebar: [120, 420], inspector: [150, 620], column: [120, 1800], name: [76, 2400], modified: [88, 2400], size: [55, 2400], kind: [60, 2400], colorLabel: [60, 2400], permissions: [96, 2400] };
+const bounds = { sidebar: [120, 420], inspector: [150, 620], tree: [88, 480], column: [120, 1800], name: [76, 2400], modified: [88, 2400], size: [55, 2400], kind: [60, 2400], colorLabel: [60, 2400], permissions: [96, 2400] };
 export const listFields = ['name', 'modified', 'size', 'kind', 'colorLabel', 'permissions'];
 const shares = [59, 27, 14, 16, 16, 18];
 const clamp = (value, min, max) => Math.max(min, Math.min(max, Math.round(value)));
@@ -29,7 +29,7 @@ export function layoutControls(app, invoke, demo, notify) {
     app.dispatchEvent(new Event('list-columns-change'));
   }
   function paint() {
-    for (const key of ['sidebar', 'inspector']) {
+    for (const key of ['sidebar', 'inspector', 'tree']) {
       if (layout[key]) css.setProperty('--' + key + '-width', layout[key] + 'px');
       else css.removeProperty('--' + key + '-width');
     }
@@ -100,6 +100,11 @@ export function layoutControls(app, invoke, demo, notify) {
         return width ? clamp(width, ...bounds[field]) : layout.listWidths[index];
       });
       return { key, width: panel.getBoundingClientRect().width, min: bounds[key][0], max: bounds[key][1], widths };
+    }
+    if (key === 'tree') {
+      const [min, limit] = bounds.tree;
+      const max = Math.max(min, Math.min(limit, panel.parentElement.clientWidth / 2));
+      return { key, width: panel.getBoundingClientRect().width, min, max };
     }
     const columns = key === 'column' ? [...panel.parentElement.children] : [];
     const other = key === 'sidebar' ? '.inspector' : '.sidebar';

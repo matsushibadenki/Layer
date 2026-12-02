@@ -25,6 +25,7 @@ pub struct Shortcut {
 pub struct Layout {
     sidebar: Option<u16>,
     inspector: Option<u16>,
+    tree: Option<u16>,
     columns: Vec<u16>,
     list_widths: Vec<Option<u16>>,
     list_fields: Option<Vec<String>>,
@@ -38,6 +39,7 @@ impl Default for Layout {
         Self {
             sidebar: None,
             inspector: None,
+            tree: None,
             columns: vec![],
             list_widths: vec![None; 3],
             list_fields: None,
@@ -72,6 +74,14 @@ impl Default for SidebarOrder {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SidebarGroup {
+    Favorites,
+    Locations,
+    Server,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Launcher {
     #[serde(default = "dirs::home_dir")]
@@ -84,6 +94,8 @@ pub struct Launcher {
     toolbar_version: u8,
     #[serde(default)]
     sidebar_order: SidebarOrder,
+    #[serde(default)]
+    sidebar_collapsed: Vec<SidebarGroup>,
     visible: bool,
     items: Vec<Shortcut>,
 }
@@ -96,13 +108,14 @@ impl Default for Launcher {
             toolbar: None,
             toolbar_version: TOOLBAR_VERSION,
             sidebar_order: SidebarOrder::default(),
+            sidebar_collapsed: Vec::new(),
             visible: true,
             items: Vec::new(),
         }
     }
 }
 
-const TOOLBAR_VERSION: u8 = 3;
+const TOOLBAR_VERSION: u8 = 4;
 
 #[derive(Default)]
 pub struct Store(Mutex<()>);
@@ -124,6 +137,7 @@ fn read(path: &Path) -> Result<Launcher, String> {
                     (1, "columns", "viewer"),
                     (2, "viewer", "viewerGrid"),
                     (3, "newWindow", "toggleTabs"),
+                    (4, "viewerGrid", "folderTree"),
                 ] {
                     if launcher.toolbar_version >= version
                         || toolbar.len() >= 40
@@ -156,7 +170,7 @@ fn update(app: &AppHandle, edit: impl FnOnce(&mut Launcher)) -> Result<Launcher,
     serde_json::to_writer(&mut temp, &launcher).map_err(|e| e.to_string())?;
     temp.flush().map_err(|e| e.to_string())?;
     temp.persist(&file).map_err(|e| e.to_string())?;
-    Ok(with_folder_icons(launcher))
+    Ok(launcher)
 }
 
 fn extension(path: &Path, name: &str) -> bool {
@@ -276,6 +290,7 @@ pub async fn add_shortcut(
             });
         }
     })
+    .map(with_folder_icons)
 }
 
 #[tauri::command]
@@ -292,6 +307,7 @@ pub fn edit_launcher(
             state.visible = value;
         }
     })
+    .map(with_folder_icons)
 }
 
 #[tauri::command]
@@ -352,6 +368,7 @@ pub fn save_layout(
     let within = |v: Option<u16>, low, high| v.is_none_or(|x| (low..=high).contains(&x));
     if !within(layout.sidebar, 120, 420)
         || !within(layout.inspector, 150, 620)
+        || !within(layout.tree, 88, 480)
         || !(24..=128).contains(&layout.icon_size)
         || !(72..=320).contains(&layout.viewer_thumb_size)
         || !(64..=184).contains(&layout.viewer_strip_size)
@@ -427,7 +444,7 @@ pub async fn set_launcher_home(
     if !folder.is_dir() || folder.to_str().is_none() {
         return Err("invalidPath".into());
     }
-    update(&app, |state| state.home = Some(folder))
+    update(&app, |state| state.home = Some(folder)).map(with_folder_icons)
 }
 
 pub(crate) fn move_in_order(
@@ -447,6 +464,20 @@ pub(crate) fn move_in_order(
         order.insert(to - usize::from(from < to) + usize::from(after), item);
     }
     true
+}
+
+#[tauri::command]
+pub fn toggle_sidebar_group(app: AppHandle, group: SidebarGroup) -> Result<(), String> {
+    let state = update(&app, |launcher| {
+        let collapsed = &mut launcher.sidebar_collapsed;
+        if collapsed.contains(&group) {
+            collapsed.retain(|saved| *saved != group);
+        } else {
+            collapsed.push(group);
+        }
+    })?;
+    app.emit("sidebar-groups-change", state.sidebar_collapsed)
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -495,6 +526,7 @@ pub fn save_toolbar(app: AppHandle, items: Vec<String>) -> Result<(), String> {
         "columns",
         "viewer",
         "viewerGrid",
+        "folderTree",
         "flex",
         "space",
         "newWindow",
@@ -539,5 +571,30 @@ mod tests {
             std::fs::write(file.path(), serde_json::to_vec(&settings).unwrap()).unwrap();
             assert_eq!(read(file.path()).unwrap().toolbar.unwrap(), keys);
         }
+    }
+
+    #[test]
+    fn adds_folder_tree_after_the_view_buttons_in_existing_toolbars() {
+        let settings = Launcher {
+            toolbar: Some(
+                ["viewerGrid", "flex", "newWindow", "toggleTabs"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            ),
+            toolbar_version: 3,
+            ..Launcher::default()
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(
+            read(file.path()).unwrap().toolbar.unwrap(),
+            [
+                "viewerGrid",
+                "folderTree",
+                "flex",
+                "newWindow",
+                "toggleTabs"
+            ]
+        );
     }
 }
