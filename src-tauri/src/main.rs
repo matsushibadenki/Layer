@@ -4,19 +4,34 @@ mod ai;
 mod color_label;
 mod filesystem;
 mod fonts;
+mod google_drive;
+mod image_pinch;
+mod item_actions;
 mod launcher;
 mod local_path;
+mod media;
+mod permissions;
+mod preferences;
 mod transfer;
+mod viewer;
+#[cfg(target_os = "linux")]
+mod volume_move;
+mod watch;
 mod windows;
 // Imported engines retain transfer methods for later integration.
 #[allow(dead_code)]
 mod ftp_client;
 mod remote;
+mod remote_jobs;
+mod remote_store;
+mod remote_transfer;
+mod s3_client;
 #[allow(dead_code)]
 mod samba_client;
 #[allow(dead_code)]
 mod sftp_client;
 mod ssh;
+mod ssh_keys;
 #[allow(dead_code)]
 mod webdav_client;
 
@@ -45,6 +60,7 @@ struct Column {
 #[derive(Serialize)]
 struct Snapshot {
     path: String,
+    media: media::Media,
     entries: Vec<Entry>,
     columns: Vec<Column>,
     crumbs: Vec<(String, String)>,
@@ -63,8 +79,12 @@ struct Snapshot {
 }
 
 struct Document {
+    watcher: Option<watch::DirectoryWatch>,
+    viewer_lease: Option<viewer::Lease>,
+    image_pinch_region: Option<image_pinch::Region>,
     history: Vec<PathBuf>,
     index: usize,
+    media: media::Media,
     entries: Vec<Entry>,
     selection: Vec<String>,
     clipboard: Arc<Mutex<transfer::Clipboard>>,
@@ -76,8 +96,18 @@ struct Document {
 
 impl Document {
     fn new(path: PathBuf, clipboard: Arc<Mutex<transfer::Clipboard>>) -> Self {
+        let listed = list(&path);
+        let media = if listed.is_ok() {
+            media::for_path(&path)
+        } else {
+            media::Media::Unknown
+        };
         Self {
-            entries: list(&path).unwrap_or_default(),
+            watcher: None,
+            viewer_lease: None,
+            image_pinch_region: None,
+            entries: listed.unwrap_or_default(),
+            media,
             history: vec![path],
             index: 0,
             selection: vec![],
@@ -94,6 +124,8 @@ impl Document {
     }
 
     fn clear_selection(&mut self) {
+        self.viewer_lease = None;
+        self.image_pinch_region = None;
         self.selection.clear();
         self.preview = None;
     }
@@ -109,6 +141,10 @@ impl Document {
         } else {
             None
         };
+        if self.selection.as_slice() != [path.as_str()] {
+            self.viewer_lease = None;
+            self.image_pinch_region = None;
+        }
         self.selection = vec![path];
         Ok(())
     }
@@ -131,6 +167,8 @@ impl Document {
         if paths.len() == 1 {
             return self.select(paths.pop().unwrap());
         }
+        self.viewer_lease = None;
+        self.image_pinch_region = None;
         self.selection = paths;
         self.preview = None;
         Ok(())
@@ -141,6 +179,7 @@ impl Document {
             return Err("invalidPath".into());
         }
         let entries = list(&path)?;
+        self.media = media::for_path(&path);
         if self.path() != path {
             self.history.truncate(self.index + 1);
             self.history.push(path);
@@ -158,7 +197,9 @@ impl Document {
             self.index.checked_sub(1)
         };
         if let Some(index) = next.filter(|index| *index < self.history.len()) {
-            self.entries = list(&self.history[index])?;
+            let path = &self.history[index];
+            self.entries = list(path)?;
+            self.media = media::for_path(path);
             self.index = index;
             self.clear_selection();
         }
@@ -177,6 +218,57 @@ impl Document {
             .collect();
         self.select_many(paths)?;
         Ok(())
+    }
+
+    fn update_watch(&mut self, app: &AppHandle, owner: &str) -> bool {
+        if self.watcher.is_none() {
+            let app = app.clone();
+            let label = owner.to_owned();
+            self.watcher = watch::DirectoryWatch::new(move || {
+                let _ = app.emit_to(label.as_str(), "folder-invalidated", ());
+            })
+            .ok();
+        }
+        let mut paths = std::collections::HashSet::from([self.path().to_owned()]);
+        if self.mode == "columns" {
+            paths.extend(self.path().parent().map(Path::to_owned));
+            paths.extend(
+                self.selected_column_folder()
+                    .map(|item| PathBuf::from(&item.path)),
+            );
+        }
+        self.watcher
+            .as_mut()
+            .is_some_and(|watcher| watcher.update(paths))
+    }
+
+    fn refresh_watched(&mut self) -> Result<(), String> {
+        let gone = match fs::metadata(self.path()) {
+            Ok(metadata) => !metadata.is_dir(),
+            Err(e) => matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ),
+        };
+        if gone {
+            let parent = self
+                .path()
+                .ancestors()
+                .skip(1)
+                .find(|p| p.is_dir())
+                .ok_or("missing")?
+                .to_owned();
+            return self.navigate(parent);
+        }
+        self.refresh()
+    }
+
+    fn selected_column_folder(&self) -> Option<&Entry> {
+        self.entries.iter().find(|item| {
+            item.kind == "folder"
+                && self.selection.as_slice() == std::slice::from_ref(&item.path)
+                && !filesystem::needs_explicit_open(Path::new(&item.path))
+        })
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -209,10 +301,7 @@ impl Document {
                     });
                 }
             }
-            if let Some(folder) = self.entries.iter().find(|item| {
-                item.kind == "folder"
-                    && self.selection.as_slice() == std::slice::from_ref(&item.path)
-            }) {
+            if let Some(folder) = self.selected_column_folder() {
                 if let Ok(entries) = list(Path::new(&folder.path)) {
                     columns.push(Column {
                         path: folder.path.clone(),
@@ -224,6 +313,7 @@ impl Document {
         }
         Snapshot {
             path: path.to_string_lossy().into_owned(),
+            media: self.media,
             crumbs,
             columns,
             entries: self.entries.clone(),
@@ -242,7 +332,7 @@ impl Document {
             inspector: self.inspector,
             mode: self.mode.clone(),
             hidden: self.hidden,
-            trash: cfg!(target_os = "linux"),
+            trash: true,
         }
     }
 }
@@ -260,7 +350,7 @@ fn places(path: &Path) -> Vec<Place> {
     .into_iter()
     .filter_map(|(label, path)| {
         let path = path
-            .filter(|p| p.is_dir())?
+            .filter(|p| cfg!(target_os = "macos") || p.is_dir())?
             .into_os_string()
             .into_string()
             .ok()?;
@@ -270,50 +360,15 @@ fn places(path: &Path) -> Vec<Place> {
 }
 
 #[tauri::command]
-async fn open_preferences(
-    app: AppHandle,
-    language: String,
-    section: Option<String>,
-) -> Result<(), String> {
-    let section = section
-        .as_deref()
-        .filter(|s| ["theme", "language", "ai", "server", "launcher"].contains(s));
-    if let Some(window) = app.get_webview_window("preferences") {
-        if let Some(section) = section {
-            window
-                .emit("preferences-section", section)
-                .map_err(|e| e.to_string())?;
-        }
-        window.unminimize().map_err(|e| e.to_string())?;
-        return window.set_focus().map_err(|e| e.to_string());
-    }
-    let title = match language.as_str() {
-        "ja" => "環境設定 · Layer",
-        "zh-CN" => "设置 · Layer",
-        _ => "Settings · Layer",
-    };
-    WebviewWindowBuilder::new(
-        &app,
-        "preferences",
-        WebviewUrl::App(
-            format!(
-                "index.html?panel=preferences&section={}",
-                section.unwrap_or("theme")
-            )
-            .into(),
-        ),
-    )
-    .title(title)
-    .inner_size(620.0, 400.0)
-    .min_inner_size(320.0, 280.0)
-    .build()
-    .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-#[tauri::command]
 async fn snapshot(app: AppHandle, window: tauri::WebviewWindow) -> Result<Snapshot, String> {
-    run(app, windows::owner(window.label()).to_owned(), None, None).await
+    run(
+        app,
+        windows::owner(window.label()).to_owned(),
+        None,
+        None,
+        None,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -322,12 +377,14 @@ async fn dispatch(
     window: tauri::WebviewWindow,
     action: String,
     value: Option<String>,
+    targets: Option<Vec<String>>,
 ) -> Result<Snapshot, String> {
     run(
         app,
         windows::owner(window.label()).to_owned(),
         Some(action),
         value,
+        targets,
     )
     .await
 }
@@ -337,6 +394,7 @@ async fn run(
     owner: String,
     action: Option<String>,
     value: Option<String>,
+    targets: Option<Vec<String>>,
 ) -> Result<Snapshot, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let browsers = app.state::<windows::Browsers>();
@@ -348,15 +406,16 @@ async fn run(
             if let Some(window) = app.get_webview_window(&inspector) {
                 window.set_focus().map_err(|e| e.to_string())?;
             } else {
-                WebviewWindowBuilder::new(
-                    &app,
-                    &inspector,
-                    WebviewUrl::App("index.html?panel=inspector".into()),
+                windows::build_with_custom_header(
+                    WebviewWindowBuilder::new(
+                        &app,
+                        &inspector,
+                        WebviewUrl::App("index.html?panel=inspector".into()),
+                    )
+                    .title("Layer · Inspector")
+                    .inner_size(320.0, 480.0)
+                    .min_inner_size(260.0, 320.0),
                 )
-                .title("Layer · Inspector")
-                .inner_size(320.0, 480.0)
-                .min_inner_size(260.0, 320.0)
-                .build()
                 .map_err(|e| e.to_string())?;
             }
         }
@@ -367,6 +426,9 @@ async fn run(
         }
         let mut document = state.lock().map_err(|e| e.to_string())?;
         let value = value.unwrap_or_default();
+        if let Some(paths) = targets {
+            document.select_many(paths)?;
+        }
         let mut transfer_error = None;
         let mut changed_folders = Vec::new();
         match action {
@@ -466,6 +528,23 @@ async fn run(
                     document.select_many(paths)?;
                 }
             }
+            "setPermissions" => {
+                let [path] = document.selection.as_slice() else {
+                    return Err("missing".into());
+                };
+                let change = serde_json::from_str(&value).map_err(|_| "unsupported")?;
+                let path = Path::new(path);
+                if let Err(reason) = permissions::edit(path, &change) {
+                    transfer_error = Some((
+                        path.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                        reason,
+                    ));
+                }
+                document.refresh()?;
+            }
             "setLabel" => {
                 #[derive(serde::Deserialize)]
                 struct LabelRequest {
@@ -503,9 +582,20 @@ async fn run(
                 document.refresh()?;
             }
             "clear" => document.clear_selection(),
-            "refresh" => document.refresh()?,
-            "mode" if ["list", "grid", "columns"].contains(&value.as_str()) => {
-                document.mode = value
+            "refresh" => {
+                document.refresh()?;
+                document.media = media::for_path(document.path());
+            }
+            "refreshWatched" => document.refresh_watched()?,
+            "mode"
+                if ["list", "grid", "columns", "viewer", "viewerGrid"]
+                    .contains(&value.as_str()) =>
+            {
+                if document.mode != value {
+                    document.viewer_lease = None;
+                    document.image_pinch_region = None;
+                }
+                document.mode = value;
             }
             "hidden" => {
                 document.hidden = !document.hidden;
@@ -557,12 +647,63 @@ async fn run(
                     document.select(target.to_string_lossy().into_owned())?;
                 }
             }
-            "trash" => {
+            "archive" => {
+                let result = item_actions::archive(document.path(), &document.selection)?;
+                document.refresh()?;
+                document.select(result.to_string_lossy().into_owned())?;
+            }
+            "duplicate" | "alias" | "trash" => {
+                if document.selection.is_empty() {
+                    return Err("missing".into());
+                }
+                let mut added = Vec::new();
+                for selected in &document.selection {
+                    let path = Path::new(selected);
+                    let result = if action == "trash" {
+                        item_actions::trash(path).map(|_| None)
+                    } else {
+                        item_actions::sibling(path, action == "alias").map(Some)
+                    };
+                    match result {
+                        Ok(Some(target)) => added.push(target.to_string_lossy().into_owned()),
+                        Ok(None) => {}
+                        Err(reason) => {
+                            transfer_error = Some((
+                                path.file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned(),
+                                reason,
+                            ));
+                            break;
+                        }
+                    }
+                }
+                document.refresh()?;
+                if !added.is_empty() {
+                    document.select_many(added)?;
+                }
+            }
+            "reveal" | "terminal" | "quickLook" => {
                 let [path] = document.selection.as_slice() else {
                     return Err("missing".into());
                 };
-                trash(path)?;
-                document.refresh()?;
+                let path = Path::new(path);
+                match action {
+                    "reveal" => item_actions::reveal(path)?,
+                    "terminal" => {
+                        item_actions::terminal(if path.is_dir() { path } else { document.path() })?
+                    }
+                    #[cfg(target_os = "macos")]
+                    "quickLook" => {
+                        std::process::Command::new("/usr/bin/qlmanage")
+                            .arg("-p")
+                            .arg(path)
+                            .spawn()
+                            .map_err(|e| e.to_string())?;
+                    }
+                    _ => return Err("unsupported".into()),
+                }
             }
             "inspector" => {
                 document.inspector = if document.inspector == "docked" {
@@ -575,6 +716,26 @@ async fn run(
             "dock" => document.inspector = "docked",
             _ => return Err("unsupported".into()),
         }
+        // Register before rescanning to close the gap between navigation and subscription.
+        if document.update_watch(&app, &owner) {
+            document.refresh_watched()?;
+        }
+        if document.mode == "viewer"
+            && document.selection.is_empty()
+            && matches!(
+                action,
+                "snapshot" | "mode" | "navigate" | "go" | "back" | "forward" | "open"
+            )
+        {
+            if let Some(path) = document
+                .entries
+                .iter()
+                .find(|item| item.kind == "file" && (document.hidden || !item.hidden))
+                .map(|item| item.path.clone())
+            {
+                document.select(path)?;
+            }
+        }
         let mut snapshot = document.snapshot();
         snapshot.transfer_error = transfer_error;
         if action != "snapshot" {
@@ -582,7 +743,18 @@ async fn run(
             if ["copy", "cut", "paste", "dropFiles"].contains(&action) {
                 let _ = app.emit("clipboard-count", snapshot.clipboard_count);
             }
-            if ["mkdir", "rename", "trash", "setLabel"].contains(&action) {
+            if [
+                "mkdir",
+                "rename",
+                "trash",
+                "setLabel",
+                "setPermissions",
+                "duplicate",
+                "archive",
+                "alias",
+            ]
+            .contains(&action)
+            {
                 changed_folders.push(document.path().to_owned());
             }
             if !changed_folders.is_empty() {
@@ -593,24 +765,6 @@ async fn run(
     })
     .await
     .map_err(|e| e.to_string())?
-}
-
-#[cfg(target_os = "linux")]
-fn trash(path: &str) -> Result<(), String> {
-    let output = std::process::Command::new("gio")
-        .args(["trash", "--", path])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().into())
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn trash(_: &str) -> Result<(), String> {
-    Err("unsupported".into())
 }
 
 fn is_launcher(path: &Path) -> Result<bool, String> {
@@ -654,11 +808,29 @@ fn main() {
         .or_else(|| std::env::current_dir().ok())
         .expect("No starting directory");
     tauri::Builder::default()
-        .setup(|_| {
+        .setup(|app| {
+            let store = remote_store::Store::open(&app.path().app_data_dir()?)?;
+            app.manage(store);
+            #[cfg(target_os = "macos")]
+            image_pinch::install_macos(app.handle());
             #[cfg(target_os = "linux")]
             if let Some(settings) = gtk::Settings::default() {
                 use gtk::prelude::GtkSettingsExt;
                 settings.set_gtk_xft_antialias(1);
+            }
+            if let Some(window) = app.get_webview_window("main") {
+                #[cfg(target_os = "macos")]
+                {
+                    window.set_title_bar_style(tauri::TitleBarStyle::Overlay)?;
+                    windows::show_with_custom_header_on_main(&window)?;
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    window.set_decorations(false)?;
+                    #[cfg(target_os = "linux")]
+                    image_pinch::install_linux(&window)?;
+                    window.show()?;
+                }
             }
             Ok(())
         })
@@ -667,13 +839,23 @@ fn main() {
         .register_asynchronous_uri_scheme_protocol("layerfont", fonts::serve)
         .manage(windows::Browsers::new(path))
         .manage(remote::RemoteState::default())
+        .manage(google_drive::GoogleState::default())
+        .manage(viewer::Streams::default())
         .manage(ai::AiState::default())
         .invoke_handler(tauri::generate_handler![
             snapshot,
             dispatch,
-            open_preferences,
+            preferences::open_preferences,
+            preferences::fit_preferences_window,
+            item_actions::open_with,
+            item_actions::share_items,
             windows::new_file_window,
+            windows::open_ai_window,
             windows::begin_file_drag,
+            viewer::viewer_media,
+            image_pinch::set_image_pinch_region,
+            viewer::viewer_thumbnail,
+            viewer::release_viewer_thumbnail,
             launcher::launcher_state,
             launcher::save_layout,
             launcher::save_toolbar,
@@ -682,9 +864,27 @@ fn main() {
             launcher::edit_launcher,
             launcher::launch_shortcut,
             remote::connect_remote,
+            remote::connect_s3,
+            remote::choose_remote_ssh_key,
             remote::remote_status,
             remote::browse_remote,
+            remote_jobs::queue_remote_upload,
+            remote_jobs::queue_remote_download,
+            remote_jobs::remote_jobs,
+            remote_jobs::remote_resume_job,
+            remote_store::remote_bookmarks,
+            remote_store::remote_bookmark_get,
+            remote_store::remote_bookmark_save,
+            remote_store::remote_bookmark_edit,
+            remote::remote_use_bookmark,
+            ssh_keys::ssh_keys_list,
             remote::disconnect_remote,
+            remote::google_drive_status,
+            remote::import_google_drive_credentials,
+            remote::authorize_google_drive,
+            remote::sign_out_google_drive,
+            remote::connect_google_drive,
+            remote::open_google_drive_file,
             remote::probe_remote,
             ai::ai_status,
             ai::ai_sign_in,

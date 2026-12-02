@@ -43,6 +43,32 @@ macro_rules! ftp_stream {
     }};
 }
 
+async fn copy_upload<W, F, Fut>(
+    reader: &mut tokio::fs::File,
+    writer: &mut W,
+    buffer: &mut [u8],
+    total: u64,
+    on_progress: &mut F,
+) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    F: FnMut(u64, u64) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let mut transferred = 0;
+    loop {
+        let count = reader.read(buffer).await?;
+        if count == 0 {
+            break;
+        }
+        writer.write_all(&buffer[..count]).await?;
+        transferred += count as u64;
+        on_progress(transferred, total).await?;
+    }
+    anyhow::ensure!(transferred == total, "remoteUploadChanged");
+    Ok(())
+}
+
 /// FTP/FTPS client using `suppaftp` with async support.
 pub struct FtpClient {
     stream: Option<FtpStreamKind>,
@@ -306,6 +332,21 @@ impl FtpClient {
         Ok(result)
     }
 
+    pub(crate) async fn directory_exists(&mut self, path: &str) -> Result<bool> {
+        ftp_stream!(self, client => {
+            let original = client.pwd().await?;
+            if client.cwd(path).await.is_err() { return Ok(false); }
+            client.cwd(&original).await?;
+            Ok(true)
+        })
+    }
+
+    pub async fn path_exists(&mut self, path: &str) -> Result<bool> {
+        Ok(ftp_stream!(self, stream => {
+            stream.mlst(Some(path)).await.is_ok() || stream.size(path).await.is_ok()
+        }))
+    }
+
     /// Download a remote file to a local path. Returns bytes downloaded.
     pub async fn download_file(&mut self, remote_path: &str, local_path: &str) -> Result<u64> {
         let data: Vec<u8> = ftp_stream!(self, s => {
@@ -461,25 +502,41 @@ impl FtpClient {
 
     /// Upload a local file to a remote path. Returns bytes uploaded.
     pub async fn upload_file(&mut self, local_path: &str, remote_path: &str) -> Result<u64> {
-        let data = tokio::fs::read(local_path)
+        self.upload_file_with_progress(local_path, remote_path, |_, _| async { Ok(()) })
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to read local file '{}': {}", local_path, e))?;
-        let total_bytes = data.len() as u64;
+    }
 
+    pub async fn upload_file_with_progress<F, Fut>(
+        &mut self,
+        local_path: &str,
+        remote_path: &str,
+        mut on_progress: F,
+    ) -> Result<u64>
+    where
+        F: FnMut(u64, u64) -> Fut,
+        Fut: Future<Output = Result<()>>,
+    {
+        let mut reader = tokio::fs::File::open(local_path).await?;
+        let total_bytes = reader.metadata().await?.len();
+        let mut buffer = vec![0; 64 * 1024];
+        on_progress(0, total_bytes).await?;
         let stream = self
             .stream
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("FTP session not connected"))?;
-        let mut reader = Cursor::new(data);
 
         match stream {
             FtpStreamKind::Plain(stream) => {
-                stream
-                    .put_file(remote_path, &mut reader)
-                    .await
-                    .map_err(|e| {
-                        anyhow::anyhow!("Failed to upload file '{}': {}", remote_path, e)
-                    })?;
+                let mut data = stream.put_with_stream(remote_path).await?;
+                copy_upload(
+                    &mut reader,
+                    &mut data,
+                    &mut buffer,
+                    total_bytes,
+                    &mut on_progress,
+                )
+                .await?;
+                stream.finalize_put_stream(data).await?;
             }
             FtpStreamKind::Secure(stream) => {
                 // tokio-rustls sends TLS close_notify on shutdown but deliberately
@@ -491,11 +548,14 @@ impl FtpClient {
                 let mut data_stream = stream.put_with_stream(remote_path).await.map_err(|e| {
                     anyhow::anyhow!("Failed to start upload for '{}': {}", remote_path, e)
                 })?;
-                tokio::io::copy(&mut reader, &mut data_stream)
-                    .await
-                    .map_err(|e| {
-                        anyhow::anyhow!("Failed to upload file '{}': {}", remote_path, e)
-                    })?;
+                copy_upload(
+                    &mut reader,
+                    &mut data_stream,
+                    &mut buffer,
+                    total_bytes,
+                    &mut on_progress,
+                )
+                .await?;
                 data_stream.shutdown().await.map_err(|e| {
                     anyhow::anyhow!("Failed to finish TLS upload for '{}': {}", remote_path, e)
                 })?;

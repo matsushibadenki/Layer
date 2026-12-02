@@ -24,7 +24,7 @@ export function createLauncher({ invoke, demo, label, attr, render, navigate }) 
         (editing ? '<span class="unpin-mark" aria-hidden="true">−</span>' : '') + '</button>';
     }).join('');
     return '<nav class="launcher-rail" aria-label="' + label('launcher') + '"><button type="button" class="tool pin-home" data-rail="home" title="' + label('home') + '" aria-label="' + label('home') + '">' + icon('home') + '</button>' +
-      '<div class="pinned-items">' + items + '</div><button type="button" class="tool pin-add" data-rail="pinMenu" aria-expanded="' + menu +
+      '<div class="pinned-items">' + items + '</div><button type="button" class="pin-add" data-rail="pinMenu" aria-expanded="' + menu +
       '" title="' + label('pinMenu') + '" aria-label="' + label('pinMenu') + '">' + icon('plus') + '</button>' +
       (menu ? '<div class="rail-menu">' + menuAction('pinCurrent') + (demo ? '' : menuAction('pinFolder') + menuAction('pinApp')) +
         (items ? menuAction('editPins') : '') + '</div>' : '') +

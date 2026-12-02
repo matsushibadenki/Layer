@@ -52,7 +52,15 @@ fn transfer(source: &Path, directory: &Path, cutting: bool) -> Result<PathBuf, S
         return Err("exists".into());
     }
     if cutting {
-        rename_without_overwrite(source, &target)?;
+        match crate::filesystem::rename_exclusive(source, &target) {
+            Ok(()) => {}
+            #[cfg(target_os = "linux")]
+            Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+                crate::volume_move::move_item(source, &target)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err("exists".into()),
+            Err(e) => return Err(e.to_string()),
+        }
     } else {
         let stage = tempfile::Builder::new()
             .prefix(".layer-copy-")
@@ -65,7 +73,7 @@ fn transfer(source: &Path, directory: &Path, cutting: bool) -> Result<PathBuf, S
     Ok(target)
 }
 
-fn copy_item(source: &Path, target: &Path) -> io::Result<()> {
+pub(crate) fn copy_item(source: &Path, target: &Path) -> io::Result<()> {
     let info = fs::symlink_metadata(source)?;
     if info.is_symlink() {
         let link = fs::read_link(source)?;

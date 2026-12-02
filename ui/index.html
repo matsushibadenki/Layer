@@ -9,13 +9,11 @@
 </head>
 <body>
   <div id="app"><p class="empty">Layer</p></div>
-  <dialog id="label-dialog" aria-labelledby="label-title"></dialog>
-  <dialog id="toolbar-editor" aria-labelledby="toolbar-title"></dialog>
-  <dialog id="ai-dialog" aria-labelledby="ai-title"></dialog>
-  <dialog id="remote-dialog" aria-labelledby="remote-title"></dialog>
-  <dialog id="dialog" aria-labelledby="dialog-title">
-    <form method="dialog">
-      <strong id="dialog-title"></strong>
+  <dialog id="label-dialog" class="window-dialog" aria-labelledby="label-title"></dialog>
+  <dialog id="toolbar-editor" class="window-dialog" aria-labelledby="toolbar-title"></dialog>
+  <dialog id="remote-dialog" class="window-dialog" aria-labelledby="remote-title"></dialog>
+  <dialog id="dialog" class="window-dialog" aria-labelledby="dialog-title">
+    <form class="window-dialog-body" method="dialog">
       <input id="dialog-input" autocomplete="off" spellcheck="false">
       <div class="dialog-actions">
         <button value="cancel" id="cancel"></button>

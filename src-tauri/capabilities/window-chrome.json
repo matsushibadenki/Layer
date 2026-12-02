@@ -1,0 +1,9 @@
+{
+  "identifier": "window-chrome",
+  "windows": ["main", "files-*", "ai", "preferences", "inspector-*"],
+  "permissions": [
+    "core:window:allow-close",
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize"
+  ]
+}

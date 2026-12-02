@@ -1,6 +1,7 @@
 import { icon } from './icons.js';
+import { windowBar } from './window-bar.js';
 
-const defaults = ['launcher', 'favorites', 'back', 'forward', 'grid', 'list', 'columns', 'flex', 'newWindow', 'inspector', 'server', 'ai', 'settings', 'search'];
+const defaults = ['launcher', 'favorites', 'back', 'forward', 'grid', 'list', 'columns', 'viewer', 'viewerGrid', 'flex', 'newWindow', 'inspector', 'server', 'ai', 'settings', 'search'];
 const choices = [...defaults, 'space'];
 const glyphs = { launcher: 'rail', favorites: 'sidebar', flex: 'expand', space: 'space', server: 'network' };
 export function toolbarEditor({ invoke, demo, label, render, notify }) {
@@ -8,7 +9,16 @@ export function toolbarEditor({ invoke, demo, label, render, notify }) {
   let items = [...defaults], draft = [], selected = -1, drag;
   const spacer = key => ['space','flex'].includes(key);
   function load(saved) {
-    if (demo) try { saved = JSON.parse(localStorage.getItem('layer-demo-toolbar')); } catch {}
+    if (demo) try {
+      const stored = JSON.parse(localStorage.getItem('layer-demo-toolbar'));
+      saved = stored?.items ?? stored;
+      if (Array.isArray(stored) && stored.includes('columns') && !stored.includes('viewer')) {
+        stored.splice(stored.indexOf('columns') + 1, 0, 'viewer');
+      }
+      if (!stored?.version && Array.isArray(saved) && saved.includes('viewer') && !saved.includes('viewerGrid')) {
+        saved.splice(saved.indexOf('viewer') + 1, 0, 'viewerGrid');
+      }
+    } catch {}
     items = Array.isArray(saved) ? saved.filter(key => choices.includes(key)) : [...defaults];
   }
   function draw() {
@@ -17,12 +27,13 @@ export function toolbarEditor({ invoke, demo, label, render, notify }) {
       icon(glyphs[key] || key) + '<span>' + label(key) + '</span></button>';
     const control = (command, text, disabled = false) => '<button type="button" class="ai-control" data-edit="' + command + '"' +
       (disabled ? ' disabled' : '') + '>' + label(text) + '</button>';
-    sheet.innerHTML = '<h2 id="toolbar-title">' + label('customToolbar') + '</h2><h3>' + label('arrangement') + '</h3>' +
+    sheet.innerHTML = windowBar({ title: label('customToolbar'), titleId: 'toolbar-title', closeLabel: label('closeDialog') }) +
+      '<div class="window-dialog-body"><h3>' + label('arrangement') + '</h3>' +
       '<div class="toolbar-slots" data-zone="slots">' + draft.map((key, i) => chip(key, i, false)).join('') + '</div><div class="editor-actions">' +
       control('left','earlier',selected <= 0) + control('right','later',selected < 0 || selected >= draft.length - 1) +
       control('remove','removeItem',selected < 0) + '</div><h3>' + label('availableTools') + '</h3><div class="toolbar-palette" data-zone="palette">' +
       choices.filter(key => spacer(key) || !draft.includes(key)).map(key => chip(key, -1, true)).join('') +
-      '</div><div class="editor-actions editor-footer">' + control('reset','reset') + control('cancel','cancel') + control('save','confirm') + '</div>';
+      '</div><div class="editor-actions editor-footer">' + control('reset','reset') + control('cancel','cancel') + control('save','confirm') + '</div></div>';
   }
   function insert(key, index) {
     if (!choices.includes(key) || draft.length >= 40 || (!spacer(key) && draft.includes(key))) return;
@@ -40,7 +51,7 @@ export function toolbarEditor({ invoke, demo, label, render, notify }) {
   }
   sheet.addEventListener('click', async event => {
     const button = event.target.closest('button');
-    if (!button) return;
+    if (!button || button.hasAttribute('data-window-close')) return;
     const { add, slot, edit } = button.dataset;
     if (add) insert(add, draft.length);
     if (slot != null) selected = Number(slot);
@@ -51,7 +62,7 @@ export function toolbarEditor({ invoke, demo, label, render, notify }) {
     if (edit === 'reset') { draft = [...defaults]; selected = -1; }
     if (edit === 'save') {
       try {
-        if (demo) localStorage.setItem('layer-demo-toolbar', JSON.stringify(draft));
+        if (demo) localStorage.setItem('layer-demo-toolbar', JSON.stringify({ version: 2, items: draft }));
         else await invoke('save_toolbar', { items: draft });
         items = [...draft];
         sheet.close();

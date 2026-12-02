@@ -80,12 +80,20 @@ pub async fn new_file_window(app: AppHandle, window: WebviewWindow) -> Result<()
         .lock()
         .map_err(|e| e.to_string())?
         .insert(label.clone(), Arc::new(Mutex::new(doc)));
-    let result = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
+    let builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
         .title("Layer")
         .inner_size(1100.0, 720.0)
         .min_inner_size(320.0, 440.0)
-        .disable_drag_drop_handler()
-        .build();
+        .disable_drag_drop_handler();
+    let result = build_with_custom_header(builder).and_then(|window| {
+        #[cfg(target_os = "linux")]
+        if let Err(error) = crate::image_pinch::install_linux(&window) {
+            let _ = window.destroy();
+            return Err(error);
+        }
+        let _ = window;
+        Ok(())
+    });
     if let Err(error) = result {
         browsers
             .documents
@@ -127,11 +135,96 @@ pub fn begin_file_drag(
     Ok(())
 }
 
+pub const AI_WINDOW: &str = "ai";
+
+#[tauri::command]
+pub async fn open_ai_window(app: AppHandle) -> Result<(), String> {
+    let window = match app.get_webview_window(AI_WINDOW) {
+        Some(window) => window,
+        None => {
+            let builder = WebviewWindowBuilder::new(
+                &app,
+                AI_WINDOW,
+                WebviewUrl::App("index.html?panel=ai".into()),
+            )
+            .title("AI · Layer")
+            .inner_size(660.0, 410.0)
+            .min_inner_size(320.0, 280.0)
+            .center();
+
+            match build_with_custom_header(builder) {
+                Ok(window) => window,
+                Err(error) => app
+                    .get_webview_window(AI_WINDOW)
+                    .ok_or_else(|| error.to_string())?,
+            }
+        }
+    };
+    window.unminimize().map_err(|e| e.to_string())?;
+    window.set_focus().map_err(|e| e.to_string())
+}
+
+// Called from command workers. AppKit frame changes run on the main thread.
+pub fn build_with_custom_header(
+    builder: WebviewWindowBuilder<'_, tauri::Wry, AppHandle>,
+) -> tauri::Result<WebviewWindow> {
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .visible(false);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.decorations(false);
+
+    let window = builder.build()?;
+    #[cfg(target_os = "macos")]
+    {
+        let result = (|| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let host = window.clone();
+            window.run_on_main_thread(move || {
+                let _ = sender.send(show_with_custom_header_on_main(&host));
+            })?;
+            receiver
+                .recv()
+                .map_err(|error| tauri::Error::Anyhow(error.into()))?
+        })();
+        if let Err(error) = result {
+            let _ = window.destroy();
+            return Err(error);
+        }
+    }
+    Ok(window)
+}
+
+#[cfg(target_os = "macos")]
+pub fn show_with_custom_header_on_main(window: &WebviewWindow) -> tauri::Result<()> {
+    use objc2_app_kit::{NSWindow, NSWindowButton, NSWindowTitleVisibility};
+
+    let pointer = window.ns_window()?;
+    // Tauri owns this NSWindow. Borrow it on the AppKit thread.
+    let native = unsafe { &*pointer.cast::<NSWindow>() };
+    native.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    for button in [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ] {
+        if let Some(control) = native.standardWindowButton(button) {
+            control.setHidden(true);
+        }
+    }
+    window.show()
+}
+
 pub fn destroyed(window: &tauri::Window) {
     let app = window.app_handle();
     let label = window.label();
     let browsers = app.state::<Browsers>();
-    if let Some(owner) = label.strip_prefix("inspector-") {
+    if label == AI_WINDOW {
+        if browsers.documents.lock().is_ok_and(|docs| docs.is_empty()) {
+            app.exit(0);
+        }
+    } else if let Some(owner) = label.strip_prefix("inspector-") {
         if let Ok(doc) = browsers.get(owner) {
             if let Ok(mut doc) = doc.lock() {
                 doc.inspector = "docked";
@@ -145,10 +238,11 @@ pub fn destroyed(window: &tauri::Window) {
         } else {
             false
         };
-        if last {
-            app.exit(0);
-        } else if let Some(inspector) = app.get_webview_window(&format!("inspector-{label}")) {
+        if let Some(inspector) = app.get_webview_window(&format!("inspector-{label}")) {
             let _ = inspector.destroy();
+        }
+        if last && app.get_webview_window(AI_WINDOW).is_none() {
+            app.exit(0);
         }
     }
 }

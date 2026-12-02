@@ -333,6 +333,11 @@ fn parse_multistatus(xml: &str, requested_path: &str) -> Result<Vec<FileEntry>> 
                 }
                 _ => {}
             },
+            Event::Empty(element) if element.local_name().as_ref() == b"collection" => {
+                if let Some(response) = current.as_mut() {
+                    response.directory = true;
+                }
+            }
             Event::Text(text) => {
                 if let Some(response) = current.as_mut() {
                     let value = text.decode()?.into_owned();
@@ -411,6 +416,17 @@ fn normalize_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_self_closing_collections_as_child_directories() {
+        let xml = r#"<d:multistatus xmlns:d="DAV:">
+          <d:response><d:href>/root/sub/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+        </d:multistatus>"#;
+        let entries = parse_multistatus(xml, "/root").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "sub");
+        assert_eq!(entries[0].file_type, FileEntryType::Directory);
+    }
 
     #[test]
     fn parses_namespaced_unicode_multistatus_and_skips_parent() {

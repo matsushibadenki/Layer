@@ -12,10 +12,12 @@ pub struct Entry {
     pub path: String,
     pub name: String,
     pub kind: &'static str,
+    pub viewer_kind: crate::viewer::Kind,
     pub has_contents: Option<bool>,
     pub color_label: Option<String>,
     pub bytes: Option<u64>,
     pub modified: Option<u64>,
+    pub permissions: Option<crate::permissions::Permissions>,
     pub hidden: bool,
 }
 
@@ -27,48 +29,101 @@ fn error(err: std::io::Error) -> String {
     }
 }
 
+// These locations may prompt for permission when queried merely to decorate
+// their parent listing. Compare paths without consulting the filesystem.
+#[cfg(target_os = "macos")]
+pub fn needs_explicit_open(path: &Path) -> bool {
+    use std::sync::OnceLock;
+    static PROTECTED: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    let roots = PROTECTED.get_or_init(|| {
+        let mut paths: Vec<_> = [
+            dirs::desktop_dir(),
+            dirs::document_dir(),
+            dirs::download_dir(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if let Some(home) = dirs::home_dir() {
+            paths.extend(
+                [".Trash", "Library/Mobile Documents", "Library/CloudStorage"]
+                    .map(|child| home.join(child)),
+            );
+        }
+        paths
+    });
+    roots.iter().any(|root| path == root)
+        || path.parent().is_some_and(|parent| {
+            parent == Path::new("/Volumes") || parent == Path::new("/Network")
+        })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn needs_explicit_open(_: &Path) -> bool {
+    false
+}
+
 pub fn entry(path: &Path) -> Result<Entry, String> {
-    let info = fs::symlink_metadata(path).map_err(error)?;
-    let target = if info.is_symlink() {
-        fs::metadata(path).ok()
-    } else {
-        None
-    };
-    let kind = if target.as_ref().unwrap_or(&info).is_dir() {
-        "folder"
-    } else if info.is_file() || target.as_ref().is_some_and(|m| m.is_file()) {
-        "file"
-    } else {
-        "other"
-    };
+    read_entry(path, false)
+}
+
+fn read_entry(path: &Path, background: bool) -> Result<Entry, String> {
     let name = path
         .file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned();
-    #[cfg(windows)]
-    let platform_hidden = {
-        use std::os::windows::fs::MetadataExt;
-        info.file_attributes() & 2 != 0
-    };
-    #[cfg(not(windows))]
-    let platform_hidden = false;
-    Ok(Entry {
+    let mut item = Entry {
         path: path.to_str().ok_or("Filename is not valid Unicode")?.into(),
-        hidden: name.starts_with('.') || platform_hidden,
+        hidden: name.starts_with('.'),
         name,
-        kind,
-        has_contents: (kind == "folder")
-            .then(|| folder_has_contents(path))
-            .flatten(),
-        color_label: crate::color_label::read(path),
-        bytes: (kind == "file").then(|| target.as_ref().unwrap_or(&info).len()),
-        modified: info
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs()),
-    })
+        kind: "folder",
+        viewer_kind: crate::viewer::Kind::File,
+        has_contents: None,
+        color_label: None,
+        bytes: None,
+        modified: None,
+        permissions: None,
+    };
+    // The parent listing already supplies the name. Leave the protected
+    // folder's metadata and contents for the explicit navigation.
+    if background && needs_explicit_open(path) {
+        return Ok(item);
+    }
+    let info = fs::symlink_metadata(path).map_err(error)?;
+    item.permissions = crate::permissions::read(&info);
+    // Resolve only the type of a link in a macOS listing. Probing a linked
+    // folder's contents could open a protected location elsewhere.
+    let target = if info.is_symlink() {
+        fs::metadata(path).ok()
+    } else {
+        None
+    };
+    let effective = target.as_ref().unwrap_or(&info);
+    item.kind = if effective.is_dir() {
+        "folder"
+    } else if effective.is_file() {
+        item.viewer_kind = crate::viewer::kind(path);
+        "file"
+    } else {
+        "other"
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        item.hidden |= info.file_attributes() & 2 != 0;
+    }
+    if item.kind == "folder" && !(background && cfg!(target_os = "macos") && info.is_symlink()) {
+        item.has_contents = folder_has_contents(path);
+    }
+    item.color_label = crate::color_label::read(path);
+    item.bytes = (item.kind == "file").then(|| effective.len());
+    item.modified = info
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    Ok(item)
 }
 
 pub fn folder_has_contents(path: &Path) -> Option<bool> {
@@ -83,7 +138,7 @@ pub fn list(path: &Path) -> Result<Vec<Entry>, String> {
     let mut items: Vec<_> = fs::read_dir(path)
         .map_err(error)?
         .filter_map(Result::ok)
-        .filter_map(|item| entry(&item.path()).ok())
+        .filter_map(|item| read_entry(&item.path(), true).ok())
         .collect();
     items.sort_by_cached_key(|item| {
         (
@@ -126,15 +181,18 @@ pub fn preview(path: &Path) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-#[cfg(unix)]
 pub fn rename_without_overwrite(source: &Path, target: &Path) -> Result<(), String> {
+    rename_exclusive(source, target).map_err(|e| e.to_string())
+}
+
+#[cfg(unix)]
+pub(crate) fn rename_exclusive(source: &Path, target: &Path) -> std::io::Result<()> {
     use rustix::fs::{renameat_with, RenameFlags, CWD};
-    renameat_with(CWD, source, CWD, target, RenameFlags::NOREPLACE)
-        .map_err(|err| std::io::Error::from(err).to_string())
+    renameat_with(CWD, source, CWD, target, RenameFlags::NOREPLACE).map_err(std::io::Error::from)
 }
 
 #[cfg(windows)]
-pub fn rename_without_overwrite(source: &Path, target: &Path) -> Result<(), String> {
+pub(crate) fn rename_exclusive(source: &Path, target: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     let source: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
@@ -143,13 +201,24 @@ pub fn rename_without_overwrite(source: &Path, target: &Path) -> Result<(), Stri
     if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0) } != 0 {
         Ok(())
     } else {
-        Err(std::io::Error::last_os_error().to_string())
+        Err(std::io::Error::last_os_error())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn protected_mount_entries_do_not_require_metadata_access() {
+        let path = PathBuf::from("/Volumes").join(uuid::Uuid::new_v4().to_string());
+        let listed = read_entry(&path, true).unwrap();
+        assert_eq!(listed.kind, "folder");
+        assert_eq!(listed.has_contents, None);
+        assert!(entry(&path).is_err());
+        assert!(!needs_explicit_open(&path.join("ordinary-subfolder")));
+    }
 
     #[test]
     fn accepts_one_filename_component() {

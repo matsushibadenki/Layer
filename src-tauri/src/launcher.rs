@@ -14,9 +14,9 @@ pub struct Shortcut {
     path: PathBuf,
     name: String,
     application: bool,
-    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     has_contents: Option<bool>,
-    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     color_label: Option<String>,
 }
 
@@ -26,7 +26,11 @@ pub struct Layout {
     sidebar: Option<u16>,
     inspector: Option<u16>,
     columns: Vec<u16>,
+    list_widths: Vec<Option<u16>>,
+    list_fields: Option<Vec<String>>,
     icon_size: u16,
+    viewer_thumb_size: u16,
+    viewer_strip_size: u16,
 }
 
 impl Default for Layout {
@@ -35,7 +39,11 @@ impl Default for Layout {
             sidebar: None,
             inspector: None,
             columns: vec![],
+            list_widths: vec![None; 3],
+            list_fields: None,
             icon_size: 39,
+            viewer_thumb_size: 164,
+            viewer_strip_size: 110,
         }
     }
 }
@@ -48,6 +56,8 @@ pub struct Launcher {
     layout: Layout,
     #[serde(default)]
     toolbar: Option<Vec<String>>,
+    #[serde(default)]
+    toolbar_version: u8,
     visible: bool,
     items: Vec<Shortcut>,
 }
@@ -58,6 +68,7 @@ impl Default for Launcher {
             home: dirs::home_dir(),
             layout: Layout::default(),
             toolbar: None,
+            toolbar_version: 2,
             visible: true,
             items: Vec::new(),
         }
@@ -76,7 +87,27 @@ fn settings_file(app: &AppHandle) -> Result<PathBuf, String> {
 
 fn read(path: &Path) -> Result<Launcher, String> {
     match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+        Ok(bytes) => {
+            let mut launcher: Launcher =
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            if let Some(toolbar) = launcher.toolbar.as_mut() {
+                for (version, anchor, added) in
+                    [(1, "columns", "viewer"), (2, "viewer", "viewerGrid")]
+                {
+                    if launcher.toolbar_version >= version
+                        || toolbar.len() >= 40
+                        || toolbar.iter().any(|item| item == added)
+                    {
+                        continue;
+                    }
+                    if let Some(index) = toolbar.iter().position(|item| item == anchor) {
+                        toolbar.insert(index + 1, added.into());
+                    }
+                }
+            }
+            launcher.toolbar_version = launcher.toolbar_version.max(2);
+            Ok(launcher)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Launcher::default()),
         Err(e) => Err(e.to_string()),
     }
@@ -122,7 +153,13 @@ fn is_application(path: &Path) -> bool {
 }
 
 fn with_folder_icons(mut launcher: Launcher) -> Launcher {
-    for pin in launcher.items.iter_mut().filter(|pin| !pin.application) {
+    // Loading the launcher also happens when its Home button is clicked.
+    // On macOS keep the properties from pinning and avoid opening every target.
+    for pin in launcher
+        .items
+        .iter_mut()
+        .filter(|pin| !cfg!(target_os = "macos") && !pin.application)
+    {
         pin.has_contents = crate::filesystem::folder_has_contents(&pin.path);
         pin.color_label = crate::color_label::read(&pin.path);
     }
@@ -184,6 +221,14 @@ pub async fn add_shortcut(
     .unwrap_or(path.as_os_str())
     .to_string_lossy()
     .into_owned();
+    let (has_contents, color_label) = if cfg!(target_os = "macos") && !application {
+        (
+            crate::filesystem::folder_has_contents(&path),
+            crate::color_label::read(&path),
+        )
+    } else {
+        (None, None)
+    };
     update(&app, |state| {
         if !state
             .items
@@ -195,8 +240,8 @@ pub async fn add_shortcut(
                 path,
                 name,
                 application,
-                has_contents: None,
-                color_label: None,
+                has_contents,
+                color_label,
             });
         }
     })
@@ -259,18 +304,71 @@ pub async fn launch_shortcut(app: AppHandle, id: String) -> Result<(), String> {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SizeField {
+    IconSize,
+    ViewerThumbSize,
+    ViewerStripSize,
+}
+
 #[tauri::command]
-pub fn save_layout(app: AppHandle, layout: Layout) -> Result<(), String> {
+pub fn save_layout(
+    app: AppHandle,
+    layout: Layout,
+    size_field: Option<SizeField>,
+) -> Result<(), String> {
     let within = |v: Option<u16>, low, high| v.is_none_or(|x| (low..=high).contains(&x));
     if !within(layout.sidebar, 120, 420)
         || !within(layout.inspector, 150, 620)
         || !(24..=128).contains(&layout.icon_size)
+        || !(72..=320).contains(&layout.viewer_thumb_size)
+        || !(64..=184).contains(&layout.viewer_strip_size)
+        || layout.list_widths.len() > 6
+        || layout
+            .list_widths
+            .iter()
+            .zip([76, 88, 55, 60, 60, 96])
+            .any(|(width, min)| !within(*width, min, 2400))
+        || layout.list_fields.as_ref().is_some_and(|fields| {
+            fields.is_empty()
+                || fields.len() > 6
+                || fields.iter().enumerate().any(|(i, field)| {
+                    ![
+                        "name",
+                        "modified",
+                        "size",
+                        "kind",
+                        "colorLabel",
+                        "permissions",
+                    ]
+                    .contains(&field.as_str())
+                        || fields[..i].contains(field)
+                })
+        })
         || layout.columns.len() > 3
         || layout.columns.iter().any(|w| !(120..=1800).contains(w))
     {
         return Err("unsupported".into());
     }
-    update(&app, |state| state.layout = layout).map(|_| ())
+    update(&app, |state| match size_field {
+        Some(SizeField::IconSize) => state.layout.icon_size = layout.icon_size,
+        Some(SizeField::ViewerThumbSize) => {
+            state.layout.viewer_thumb_size = layout.viewer_thumb_size
+        }
+        Some(SizeField::ViewerStripSize) => {
+            state.layout.viewer_strip_size = layout.viewer_strip_size
+        }
+        None => {
+            state.layout = Layout {
+                icon_size: state.layout.icon_size,
+                viewer_thumb_size: state.layout.viewer_thumb_size,
+                viewer_strip_size: state.layout.viewer_strip_size,
+                ..layout
+            };
+        }
+    })
+    .map(|_| ())
 }
 
 #[tauri::command]
@@ -312,6 +410,8 @@ pub fn save_toolbar(app: AppHandle, items: Vec<String>) -> Result<(), String> {
         "grid",
         "list",
         "columns",
+        "viewer",
+        "viewerGrid",
         "flex",
         "space",
         "newWindow",

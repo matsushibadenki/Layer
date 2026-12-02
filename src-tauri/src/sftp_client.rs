@@ -510,9 +510,9 @@ impl StandaloneSftpClient {
             transferred += count as u64;
             on_progress(transferred, total_bytes).await?;
         }
-        remote_file.flush().await?;
+        remote_file.shutdown().await?;
 
-        Ok(total_bytes)
+        Ok(transferred)
     }
 
     /// Create a directory on the remote server.

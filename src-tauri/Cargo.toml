@@ -25,7 +25,12 @@ rfd = { version = "0.18", default-features = false, features = ["gtk3"] }
 
 anyhow = "1"
 async-trait = "0.1"
+aws-credential-types = "=1.2.14"
+aws-sdk-s3 = { version = "=1.137.0", default-features = false, features = ["default-https-client", "rt-tokio", "rustls"] }
 futures-util = "0.3"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 percent-encoding = "2"
 quick-xml = "0.38"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
@@ -34,11 +39,20 @@ russh-keys = "0.44"
 russh-sftp = "2"
 ssh-key-ppk = { package = "ssh-key", version = "=0.7.0-rc.11", features = ["crypto", "ppk"] }
 suppaftp = { version = "10.0.2", features = ["tokio-rustls-ring"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 rustls-platform-verifier = "0.7"
 smb2 = "0.20"
 tokio = { version = "1", features = ["io-util", "sync", "time", "fs", "net"] }
 tokio-util = { version = "0.7", features = ["io"] }
 tracing = "0.1"
+notify = "8"
+zip = { version = "4.6.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSData", "NSDictionary", "NSError", "NSFileManager", "NSGeometry", "NSString", "NSURL", "NSValue"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSSharingService", "NSWindow", "NSView", "NSResponder", "NSEvent", "block2"] }
 
 [dev-dependencies]
 rustls-pemfile = "2"
@@ -48,7 +62,7 @@ xattr = "1"
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_WindowsProgramming"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"

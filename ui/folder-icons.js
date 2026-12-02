@@ -1,13 +1,13 @@
 // The two supplied folder drawings share one symbol sheet across all file views.
 const artwork = `
     <linearGradient id="closed-face" x1="45" y1="43" x2="179" y2="223" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#91B9CF"/><stop offset=".43" stop-color="#729DB6"/><stop offset="1" stop-color="#395F7C"/>
+      <stop stop-color="#77CBF5"/><stop offset=".43" stop-color="#3BA7E4"/><stop offset="1" stop-color="#126CA8"/>
     </linearGradient>
     <linearGradient id="closed-edge" x1="86" y1="40" x2="170" y2="213" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#D1E4EC"/><stop offset=".48" stop-color="#86AFC4"/><stop offset="1" stop-color="#2E506B"/>
+      <stop stop-color="#CAEEFF"/><stop offset=".48" stop-color="#62B9EC"/><stop offset="1" stop-color="#175B95"/>
     </linearGradient>
     <linearGradient id="closed-thickness" x1="128" y1="70" x2="128" y2="216" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#557D96"/><stop offset="1" stop-color="#294960"/>
+      <stop stop-color="#2985BD"/><stop offset="1" stop-color="#164E7D"/>
     </linearGradient>
     <linearGradient id="closed-crease" x1="40" y1="0" x2="216" y2="0" gradientUnits="userSpaceOnUse">
       <stop stop-color="#CDE5EF" stop-opacity="0"/><stop offset=".2" stop-color="#CDE5EF" stop-opacity=".32"/><stop offset=".8" stop-color="#CDE5EF" stop-opacity=".12"/><stop offset="1" stop-color="#CDE5EF" stop-opacity="0"/>
@@ -25,19 +25,19 @@ const artwork = `
       <path d="M44 199C46.5 202 50 203.5 55 203.5H201C206 203.5 209.5 202 212 199" stroke="url(#closed-crease)" stroke-width="1.4" stroke-linecap="round"/>
     </g>
     <linearGradient id="filled-back-gradient" x1="44" y1="42" x2="185" y2="181" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#91B9CF"/><stop offset=".48" stop-color="#648DA8"/><stop offset="1" stop-color="#385D79"/>
+      <stop stop-color="#77CBF5"/><stop offset=".48" stop-color="#359ED9"/><stop offset="1" stop-color="#176BA2"/>
     </linearGradient>
     <linearGradient id="filled-rim" x1="110" y1="56" x2="110" y2="195" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#D1E4EC"/><stop offset="1" stop-color="#385B73"/>
+      <stop stop-color="#CAEEFF"/><stop offset="1" stop-color="#226795"/>
     </linearGradient>
     <linearGradient id="filled-paper-gradient" x1="127" y1="76" x2="127" y2="123" gradientUnits="userSpaceOnUse">
       <stop stop-color="#F1F5F4"/><stop offset="1" stop-color="#A8BEC8"/>
     </linearGradient>
     <linearGradient id="filled-front-gradient" x1="75" y1="94" x2="152" y2="218" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#83B1C8"/><stop offset=".42" stop-color="#638EA9"/><stop offset="1" stop-color="#395F7C"/>
+      <stop stop-color="#60BFF0"/><stop offset=".42" stop-color="#339BDA"/><stop offset="1" stop-color="#126CA8"/>
     </linearGradient>
     <linearGradient id="filled-frontRim" x1="128" y1="92" x2="128" y2="214" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#B8D8E6"/><stop offset=".44" stop-color="#6E98B0"/><stop offset="1" stop-color="#2E506B"/>
+      <stop stop-color="#ABDEFF"/><stop offset=".44" stop-color="#409ED3"/><stop offset="1" stop-color="#175B95"/>
     </linearGradient>
     <linearGradient id="filled-crease" x1="43" y1="0" x2="212" y2="0" gradientUnits="userSpaceOnUse">
       <stop stop-color="#C0DCE8" stop-opacity="0"/><stop offset=".32" stop-color="#C0DCE8" stop-opacity=".53"/><stop offset="1" stop-color="#C0DCE8" stop-opacity="0"/>
@@ -64,8 +64,8 @@ const artwork = `
 `;
 
 const labelInks = {
-  red: [197, 85, 84], orange: [203, 133, 67], yellow: [190, 161, 67],
-  green: [87, 147, 104], blue: [74, 134, 200], purple: [149, 104, 180], gray: [130, 134, 140]
+  red: [235, 66, 73], orange: [249, 129, 32], yellow: [239, 189, 17],
+  green: [32, 175, 96], blue: [50, 110, 242], purple: [160, 80, 228], gray: [130, 134, 140]
 };
 export const colorLabels = Object.keys(labelInks);
 

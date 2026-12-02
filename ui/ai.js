@@ -1,4 +1,4 @@
-import { icon } from './icons.js';
+import { windowBar } from './window-bar.js';
 
 const text = {
   en: ['AI', 'Provider', 'Model', 'API key', 'Set key', 'Remove key', 'Continue with ChatGPT', 'Use another account', 'Sign out', 'Ready', 'Choose a credential', 'Question', 'Ask', 'Answer', 'Close', 'Working…', 'Follow the sign-in steps in your browser.', 'Check the model, key, or question.', 'Add an API key or sign in first.', 'Sign-in or authentication failed.', 'ChatGPT plan usage is unavailable or permission was declined.', 'This key has insufficient access.', 'The usage limit was reached.', 'The selected model or request was rejected.', 'The connection failed. Try again.', 'No complete text answer was returned.', 'Sign-in timed out.', 'Signed out locally. Remote revocation could not be confirmed.', 'Another operation is in progress.', 'Only the question you enter is sent. Keys and sessions last until you quit.', 'Using ChatGPT plan', 'Manage usage', 'Eligible requests use your ChatGPT plan. Review usage in ChatGPT settings.', 'Got it'],
@@ -13,8 +13,8 @@ const providers = {
 };
 const errors = { aiInput:17, aiCredential:18, aiAuth:19, aiDenied:20, aiAccess:21, aiQuota:22, aiModel:23, aiNetwork:24, aiResponse:25, aiTimeout:26, aiRevoke:27, aiBusy:28 };
 
-export function aiPanel(invoke, locale, dialog, configure, openSettings, settingsLabel) {
-  const get = selector => dialog.querySelector(selector);
+export function aiPanel(invoke, locale, panel, { configure, openSettings, settingsLabel, closeLabel }) {
+  const get = selector => panel.querySelector(selector);
   const t = index => text[locale()][index];
   let models = {};
   let provider = 'chatgpt';
@@ -47,16 +47,21 @@ export function aiPanel(invoke, locale, dialog, configure, openSettings, setting
 
   function renderCredential() {
     if (configure) get('.ai-credentials').innerHTML = credentialControls();
-    else get('.ai-current').textContent = providers[provider][0] + ' · ' + (models[provider] || providers[provider][1]);
+    else {
+      const model = models[provider] || providers[provider][1];
+      const name = get('.ai-current');
+      name.textContent = model;
+      name.title = providers[provider][0] + ' · ' + model;
+    }
     get('.ai-ready').textContent = credentials[provider] ? t(provider === 'chatgpt' ? 30 : 9) : t(10);
     if (!configure) get('.ai-send').disabled = busy || !credentials[provider];
   }
 
   async function run(command, args = {}) {
     busy = true;
-    dialog.setAttribute('aria-busy', 'true');
+    panel.setAttribute('aria-busy', 'true');
     get('.ai-status').textContent = command === 'ai_sign_in' ? t(16) : t(15);
-    const active = [...dialog.querySelectorAll('button, input, select, textarea')].filter(el => !el.disabled);
+    const active = [...panel.querySelectorAll('button, input, select, textarea')].filter(el => !el.disabled && !el.hasAttribute('data-window-close'));
     active.forEach(el => { el.disabled = true; });
     try {
       const result = await invoke(command, args);
@@ -74,19 +79,12 @@ export function aiPanel(invoke, locale, dialog, configure, openSettings, setting
       }
       active.forEach(el => { el.disabled = false; });
       busy = false;
-      dialog.removeAttribute('aria-busy');
+      panel.removeAttribute('aria-busy');
       renderCredential();
     }
   }
 
-  dialog.addEventListener('cancel', event => {
-    if (busy) event.preventDefault();
-  });
-  dialog.addEventListener('close', () => {
-    const key = get('#ai-key');
-    if (key) key.value = '';
-  });
-  dialog.addEventListener('change', event => {
+  panel.addEventListener('change', event => {
     if (event.target.id === 'ai-model') { saveModel(); return; }
     if (event.target.id !== 'ai-provider') return;
     models[provider] = get('#ai-model').value;
@@ -97,11 +95,10 @@ export function aiPanel(invoke, locale, dialog, configure, openSettings, setting
     saveModel();
     renderCredential();
   });
-  dialog.addEventListener('click', event => {
+  panel.addEventListener('click', event => {
     const name = event.target.closest('[data-ai]')?.dataset.ai;
     if (!name || busy) return;
     if (name === 'settings') { openSettings(); return; }
-    if (name === 'close') dialog.close();
     if (name === 'usage') run('ai_usage');
     if (name === 'acknowledge') {
       get('.ai-welcome').hidden = true;
@@ -121,7 +118,7 @@ export function aiPanel(invoke, locale, dialog, configure, openSettings, setting
       run('ai_save_key', { provider, key });
     }
   });
-  dialog.addEventListener('submit', event => {
+  panel.addEventListener('submit', event => {
     event.preventDefault();
     if (configure || busy || !credentials[provider]) return;
     const model = models[provider] || providers[provider][1];
@@ -132,33 +129,59 @@ export function aiPanel(invoke, locale, dialog, configure, openSettings, setting
   });
 
   async function sync() {
-    if (busy || !dialog.isConnected || !get('.ai-ready')) return;
+    if (busy || !panel.isConnected || !get('.ai-ready')) return;
     loadModel();
     try { credentials = await invoke('ai_status'); } catch { credentials = {}; }
-    if (!busy && get('.ai-ready')) renderCredential();
+    if (!busy && panel.isConnected && get('.ai-ready')) renderCredential();
   }
   if (!configure) {
-    window.addEventListener('focus', () => { if (dialog.open) sync(); });
-    window.addEventListener('storage', event => { if (dialog.open && event.key === 'layer-ai-models') sync(); });
+    window.addEventListener('focus', sync);
+    window.addEventListener('storage', event => { if (event.key === 'layer-ai-models') sync(); });
+  }
+  function localizeWindow() {
+    const closeButton = get('[data-window-close]');
+    closeButton.title = closeLabel();
+    closeButton.setAttribute('aria-label', closeButton.title);
+    get('[data-ai="settings"]').textContent = settingsLabel();
+    get('#ai-prompt').setAttribute('aria-label', t(11));
+    get('.ai-privacy').title = t(29);
+    get('.ai-privacy').textContent = t(29);
+    get('.ai-send').textContent = t(12);
+    get('.ai-result h3').textContent = t(13);
+    renderCredential();
   }
   return async () => {
-    if (dialog.open || busy) return;
+    if (!configure && get('#ai-question')) {
+      localizeWindow();
+      return;
+    }
+    if (busy) return;
     loadModel();
-    dialog.innerHTML = (configure ? '' : '<div class="remote-heading"><h2 id="ai-title">AI</h2><button type="button" class="tool" data-ai="close" title="' + t(14) +
-      '" aria-label="' + t(14) + '">' + icon('close') + '</button></div>') +
+    panel.classList.toggle('ai-window', !configure);
+    panel.innerHTML = (configure ? '' :
+      windowBar({
+        title: 'AI', closeLabel: closeLabel(), draggable: Boolean(window.__TAURI__),
+        details: '<span class="ai-current"></span>',
+        actions: '<button class="ai-control ai-settings" type="button" data-ai="settings"></button>'
+      })) +
       (configure ? '<div class="ai-selectors"><label>' + t(1) + '<select id="ai-provider">' +
       Object.entries(providers).map(([id, [name]]) => '<option value="' + id + '">' + name + '</option>').join('') +
       '</select></label><label>' + t(2) + '<input id="ai-model" required form="ai-question" maxlength="128" spellcheck="false"></label></div>' +
       '<div class="ai-credentials"></div>' +
       '<section class="ai-welcome" hidden><p>' + t(32) + '</p><button class="ai-control" type="button" data-ai="acknowledge">' + t(33) + '</button></section>' :
-      '<div class="ai-current-settings"><span class="ai-current"></span><button class="ai-control" type="button" data-ai="settings">' + settingsLabel() + '</button></div>' +
-      '<form id="ai-question"><label>' + t(11) + '<textarea id="ai-prompt" rows="4" required maxlength="16000"></textarea></label>' +
-      '<div class="ai-actions"><small>' + t(29) + '</small><button class="ai-control ai-primary ai-send" disabled type="submit">' + t(12) + '</button></div></form>') + '<div class="ai-ready" role="status"></div>' +
-      '<div class="ai-status" role="status"></div><section class="ai-result" hidden><h3>' + t(13) + '</h3><div class="ai-answer"></div></section>';
+      '<form id="ai-question"><div class="ai-window-body">' +
+      '<div class="ai-composer"><textarea id="ai-prompt" required maxlength="16000"></textarea>' +
+      '<button class="ai-send" disabled type="submit"></button></div>' +
+      '<div class="ai-status" role="status"></div><section class="ai-result" hidden><h3></h3><div class="ai-answer"></div></section></div>' +
+      '<footer class="ai-footer"><small class="ai-privacy"></small><small class="ai-ready" role="status"></small></footer></form>') +
+      (configure ? '<div class="ai-ready" role="status"></div><div class="ai-status" role="status"></div>' : '');
     if (configure) {
       get('#ai-provider').value = provider;
       get('#ai-model').value = models[provider] ?? providers[provider][1];
-    } else dialog.showModal();
+    } else {
+      localizeWindow();
+      get('#ai-prompt').focus();
+    }
     await sync();
   };
 }
