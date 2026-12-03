@@ -91,10 +91,10 @@ redistributable engine for a public release. [FFmpeg license details](https://ff
 
 The Rust conversion service owns presets, file validation and output naming.
 The `Engine` trait provides readiness and an encoder, and `PreparedEngine`
-writes to a staged output path. An in-process engine can implement these traits
-and be registered in `main.rs`. Both entry points use the same presets and
-output handling. The native engine plan covers AV2 input decoding, preview integration
-and the staged replacement of FFmpeg. [Media engine design](docs/media-engine.md)
+writes to a staged output path. New AV2, JPEG XL and native conversion work is
+planned as a standalone Rust library. Layer will call it through an adapter, sharing
+the same presets and output handling across both entry points.
+[Media engine design](docs/media-engine.md#reusable-rust-library)
 
 ### PDF previews
 
@@ -196,7 +196,8 @@ Debian 12 ARM64 has been tested on a virtual display for startup, folder creatio
 - 🟢 [Done] Configurable list columns and local item context menus. macOS uses Finder aliases, Quick Look and the system sharing picker. Linux creates symbolic links and opens an email draft for file sharing. Windows creates shortcuts. Linux and Windows preview small text files and show metadata for other items.
 - 🟢 [Done] Linux cross-filesystem moves for cut/paste and Shift-drag. Layer stages the copy using GNU coreutils, checks the source for changes and flushes the destination before removing the source. Existing names are preserved. Nested mount points must be unmounted before moving their parent.
 - 🟢 [Done] Remote file and folder transfers, checkpointed transfer queue, server bookmarks and SSH key selection.
-- 🟠 [Next] Validate AV2 input decoding with a Linux first-frame probe and pinned test vectors. [Media engine plan](docs/media-engine.md)
+- 🟠 [Next] Validate the reusable media library with an independent Linux AV2 first-frame probe and pinned test vectors. [Media engine plan](docs/media-engine.md)
+- 🔴 [Later] Read JPEG XL (`.jxl`) images for previews and conversion input, and write JPEG XL files with lossless and lossy conversion presets. [Media engine plan](docs/media-engine.md#jpeg-xl-images)
 - 🔴 [Later] Reuse the validated decoder for previews and replace FFmpeg incrementally by supported preset.
 - 🟠 [Next] Restore items from Trash and add byte-level transfer resumption where supported.
 - 🔴 [Later] Extend cross-filesystem moves to macOS and Windows.
