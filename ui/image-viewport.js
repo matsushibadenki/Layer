@@ -11,6 +11,10 @@ document.addEventListener('layer-image-pinch', event => {
   }
 });
 
+export function resetImageViewport(surface) {
+  if (active?.surface === surface) active.reset();
+}
+
 export function syncImageViewport(surface, media, invoke) {
   if (active?.surface === surface) return;
   observer.disconnect();
@@ -108,7 +112,14 @@ export function syncImageViewport(surface, media, invoke) {
     });
   }
   media.addEventListener('load', layout, { once: true });
-  active = { surface, layout, zoom };
+  function reset() {
+    scale = 1;
+    x = 0;
+    y = 0;
+    layout();
+  }
+
+  active = { surface, layout, zoom, reset };
   observer.observe(surface);
   layout();
 }

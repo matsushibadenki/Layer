@@ -1,0 +1,35 @@
+{
+  "version": "9.1",
+  "assets": {
+    "macos-x86_64": {
+      "name": "ffmpeg-darwin-amd64",
+      "size": 27348264,
+      "sha256": "a860c8d7644b2061a3b0586aeccc374b1a508e4822bd02cfb11978ab4a3e8af8"
+    },
+    "macos-aarch64": {
+      "name": "ffmpeg-darwin-arm64",
+      "size": 22622752,
+      "sha256": "e09816e80d954d3a7f7ed33ded229ab58905647357069da00b79f029cf9df33f"
+    },
+    "linux-x86_64": {
+      "name": "ffmpeg-linux-amd64",
+      "size": 85227224,
+      "sha256": "eef0b2696a32aaea7adae4cda441a6f7a34c6a7891d473a8392cee6b469fcfbe"
+    },
+    "linux-aarch64": {
+      "name": "ffmpeg-linux-arm64",
+      "size": 52334712,
+      "sha256": "24140adca648da9b6458198379cea4f9530b3733465f9b9c014c578d21841c1d"
+    },
+    "windows-x86_64": {
+      "name": "ffmpeg-windows-amd64.exe",
+      "size": 30857230,
+      "sha256": "f6dbeee07a0b5b6004c0b9ad5c57501cf77d3ced8c61674a89618fad043524a9"
+    },
+    "windows-aarch64": {
+      "name": "ffmpeg-windows-arm64.exe",
+      "size": 21686784,
+      "sha256": "8958007f7e97845491691b8d69734f88cc12b3ada820497d92c6fd72d5990f95"
+    }
+  }
+}

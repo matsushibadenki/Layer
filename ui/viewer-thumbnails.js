@@ -1,12 +1,27 @@
 import { icon } from './icons.js';
+import { viewerIsImage } from './viewer.js';
 
-export function viewerTileArtwork(item, fallback, attr) {
+export function viewerTileArtwork(item, fallback, attr, source = 'gallery') {
+  return previewArtwork(item, fallback, attr, source);
+}
+
+export function inspectorArtwork(item, fallback, attr, source) {
+  return previewArtwork(item, fallback, attr, source);
+}
+
+function previewArtwork(item, fallback, attr, source) {
   const kind = item.viewer_kind;
-  if (kind !== 'image' && kind !== 'video') return '<span class="viewer-artwork">' + fallback + '</span>';
-  const key = JSON.stringify([item.path, item.bytes, item.modified, item.permissions?.version]);
-  return '<span class="viewer-artwork" data-thumbnail="' + attr(key) + '" data-kind="' + kind + '">' +
-    fallback + '<img alt="" draggable="false" hidden>' +
-    (kind === 'video' ? '<span class="viewer-play-mark" hidden>' + icon('play') + '</span>' : '') + '</span>';
+  const icons = source === 'icons';
+  const pane = source === 'inspector' || source === 'column';
+  if (!viewerIsImage(kind) && (source === 'inspector' || kind !== 'video')) {
+    return icons ? fallback : '<span class="viewer-artwork">' + fallback + '</span>';
+  }
+  const key = JSON.stringify([item.path, item.bytes, item.modified, item.permissions?.version, source === 'column']);
+  const css = pane ? 'inspector-artwork' : icons ? 'tile-thumbnail' : 'viewer-artwork';
+  return '<span class="' + css + '" data-thumbnail="' + attr(key) + '" data-thumb-path="' + attr(item.path) +
+    '" data-kind="' + kind + '"' + (pane ? ' data-preview-source="' + source + '"' : '') + '>' +
+    fallback + '<img alt="' + (pane ? attr(item.name) : '') + '" draggable="false" hidden>' +
+    (kind === 'video' && !icons ? '<span class="viewer-play-mark" hidden>' + icon('play') + '</span>' : '') + '</span>';
 }
 
 function waitFor(source, event, ready = () => false) {
@@ -27,7 +42,7 @@ function waitFor(source, event, ready = () => false) {
   });
 }
 
-async function captureThumbnail(url, video) {
+async function captureThumbnail(url, video, column) {
   const source = document.createElement(video ? 'video' : 'img');
   source.crossOrigin = 'anonymous';
   if (video) {
@@ -53,7 +68,7 @@ async function captureThumbnail(url, video) {
     const width = video ? source.videoWidth : source.naturalWidth;
     const height = video ? source.videoHeight : source.naturalHeight;
     if (!width || !height) return null;
-    const scale = Math.min(1, 320 / width, 200 / height);
+    const scale = Math.min(1, (column ? 1280 : 320) / width, (column ? 1024 : 200) / height);
     const canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.round(width * scale));
     canvas.height = Math.max(1, Math.round(height * scale));
@@ -72,6 +87,8 @@ async function captureThumbnail(url, video) {
 
 export function createViewerThumbnails(invoke) {
   const cache = new Map();
+  const columnCache = new Map();
+  const cacheFor = tile => tile.dataset.previewSource === 'column' ? columnCache : cache;
   const working = new Set();
   const queue = new Set();
   let slots = new Map();
@@ -86,11 +103,16 @@ export function createViewerThumbnails(invoke) {
   }
 
   async function load(key, tile) {
+    const column = tile.dataset.previewSource === 'column';
     let captured;
     try {
-      const { url, token } = await invoke('viewer_thumbnail', { path: tile.closest('button').dataset.value });
+      const { url, token } = await invoke('viewer_thumbnail', {
+        path: tile.dataset.thumbPath,
+        inspector: tile.dataset.previewSource === 'inspector',
+        column
+      });
       try {
-        if (slots.has(key)) captured = await captureThumbnail(url, tile.dataset.kind === 'video').catch(() => null);
+        if (slots.has(key)) captured = await captureThumbnail(url, tile.dataset.kind === 'video', column).catch(() => null);
       } finally {
         await invoke('release_viewer_thumbnail', { token }).catch(() => {});
       }
@@ -99,15 +121,15 @@ export function createViewerThumbnails(invoke) {
     }
     if (captured !== undefined) {
       const url = captured && URL.createObjectURL(captured);
-      cache.set(key, url);
-      if (cache.size > 180) {
-        const oldest = cache.keys().next().value;
-        const expired = cache.get(oldest);
+      const entries = cacheFor(tile);
+      entries.set(key, url);
+      if (entries.size > (column ? 4 : 180)) {
+        const oldest = entries.keys().next().value;
+        const expired = entries.get(oldest);
         if (expired) URL.revokeObjectURL(expired);
-        cache.delete(oldest);
+        entries.delete(oldest);
       }
-      const current = slots.get(key);
-      if (current) paint(current, url);
+      for (const current of slots.get(key) || []) paint(current, url);
     }
     working.delete(key);
     drain();
@@ -115,10 +137,10 @@ export function createViewerThumbnails(invoke) {
 
   function drain() {
     while (working.size < 2 && queue.size) {
-      const key = queue.values().next().value;
-      queue.delete(key);
-      const tile = slots.get(key);
-      if (!tile?.isConnected || working.has(key) || cache.has(key)) continue;
+      const tile = queue.values().next().value;
+      queue.delete(tile);
+      const key = tile.dataset.thumbnail;
+      if (!tile.isConnected || working.has(key) || cacheFor(tile).has(key)) continue;
       working.add(key);
       load(key, tile);
     }
@@ -127,9 +149,9 @@ export function createViewerThumbnails(invoke) {
   const observer = new IntersectionObserver(entries => {
     for (const { target, isIntersecting } of entries) {
       const key = target.dataset.thumbnail;
-      if (slots.get(key) !== target) continue;
-      if (isIntersecting) queue.add(key);
-      else queue.delete(key);
+      if (!slots.get(key)?.includes(target)) continue;
+      if (isIntersecting) queue.add(target);
+      else queue.delete(target);
     }
     drain();
   });
@@ -137,9 +159,13 @@ export function createViewerThumbnails(invoke) {
   return root => {
     observer.disconnect();
     queue.clear();
-    slots = new Map([...root.querySelectorAll('[data-thumbnail]')].map(tile => [tile.dataset.thumbnail, tile]));
-    for (const [key, tile] of slots) {
-      if (cache.has(key)) paint(tile, cache.get(key));
+    slots = new Map();
+    for (const tile of root.querySelectorAll('[data-thumbnail]')) {
+      const key = tile.dataset.thumbnail;
+      if (!slots.has(key)) slots.set(key, []);
+      slots.get(key).push(tile);
+      const entries = cacheFor(tile);
+      if (entries.has(key)) paint(tile, entries.get(key));
       else observer.observe(tile);
     }
   };

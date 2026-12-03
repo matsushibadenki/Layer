@@ -1,4 +1,5 @@
 import { windowBar } from './window-bar.js';
+import { playMotion } from './motion.js';
 
 const text = {
   en: ['AI', 'Provider', 'Model', 'API key', 'Set key', 'Remove key', 'Continue with ChatGPT', 'Use another account', 'Sign out', 'Ready', 'Choose a credential', 'Question', 'Ask', 'Answer', 'Close', 'Working…', 'Follow the sign-in steps in your browser.', 'Check the model, key, or question.', 'Add an API key or sign in first.', 'Sign-in or authentication failed.', 'ChatGPT plan usage is unavailable or permission was declined.', 'This key has insufficient access.', 'The usage limit was reached.', 'The selected model or request was rejected.', 'The connection failed. Try again.', 'No complete text answer was returned.', 'Sign-in timed out.', 'Signed out locally. Remote revocation could not be confirmed.', 'Another operation is in progress.', 'Only the question you enter is sent. Keys and sessions last until you quit.', 'Using ChatGPT plan', 'Manage usage', 'Eligible requests use your ChatGPT plan. Review usage in ChatGPT settings.', 'Got it'],
@@ -67,9 +68,15 @@ export function aiPanel(invoke, locale, panel, { configure, openSettings, settin
       const result = await invoke(command, args);
       if (command === 'ai_ask') {
         get('.ai-answer').textContent = result;
-        get('.ai-result').hidden = false;
+        const answer = get('.ai-result');
+        answer.hidden = false;
+        playMotion(answer, 'content');
       }
-      if (command === 'ai_sign_in' && result) get('.ai-welcome').hidden = false;
+      if (command === 'ai_sign_in' && result) {
+        const welcome = get('.ai-welcome');
+        welcome.hidden = false;
+        playMotion(welcome, 'fromBottom');
+      }
       get('.ai-status').textContent = '';
     } catch (error) {
       get('.ai-status').textContent = t(errors[String(error)] ?? 24);
@@ -94,6 +101,7 @@ export function aiPanel(invoke, locale, panel, { configure, openSettings, settin
     get('.ai-status').textContent = '';
     saveModel();
     renderCredential();
+    playMotion(get('.ai-credentials'), 'content');
   });
   panel.addEventListener('click', event => {
     const name = event.target.closest('[data-ai]')?.dataset.ai;

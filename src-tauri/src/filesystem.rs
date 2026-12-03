@@ -12,6 +12,7 @@ pub struct Entry {
     pub path: String,
     pub name: String,
     pub kind: &'static str,
+    pub conversion_kind: Option<crate::conversion::Media>,
     pub viewer_kind: crate::viewer::Kind,
     pub has_contents: Option<bool>,
     pub color_label: Option<String>,
@@ -78,6 +79,7 @@ fn read_entry(path: &Path, background: bool) -> Result<Entry, String> {
         hidden: name.starts_with('.'),
         name,
         kind: "folder",
+        conversion_kind: None,
         viewer_kind: crate::viewer::Kind::File,
         has_contents: None,
         color_label: None,
@@ -104,6 +106,9 @@ fn read_entry(path: &Path, background: bool) -> Result<Entry, String> {
         "folder"
     } else if effective.is_file() {
         item.viewer_kind = crate::viewer::kind(path);
+        if info.is_file() {
+            item.conversion_kind = crate::conversion::input_kind(path);
+        }
         "file"
     } else {
         "other"

@@ -1,4 +1,8 @@
-use crate::{windows::Browsers, Document};
+use crate::{
+    lumapaint_preview, pdf_preview, vector_preview,
+    windows::{self, Browsers},
+    Document,
+};
 use futures_util::stream;
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, StreamBody};
 use hyper::{
@@ -30,25 +34,46 @@ use uuid::Uuid;
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Image,
+    Vector,
+    Project,
+    Pdf,
     Video,
     Audio,
     File,
+}
+
+impl Kind {
+    pub(crate) fn is_image(self) -> bool {
+        matches!(self, Self::Image | Self::Vector | Self::Project | Self::Pdf)
+    }
 }
 
 pub fn kind(path: &Path) -> Kind {
     format(path).map_or(Kind::File, |(kind, _)| kind)
 }
 
+fn is_lumapaint(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("lumapaint"))
+}
+
 fn format(path: &Path) -> Option<(Kind, &'static str)> {
+    if is_lumapaint(path) {
+        return Some((Kind::Project, vector_preview::MIME));
+    }
+    if vector_preview::Format::for_path(path).is_some() {
+        return Some((Kind::Vector, vector_preview::MIME));
+    }
     use Kind::{Audio, Image, Video};
     Some(
         match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "pdf" => (Kind::Pdf, vector_preview::MIME),
             "jpg" | "jpeg" => (Image, "image/jpeg"),
             "png" | "apng" => (Image, "image/png"),
             "gif" => (Image, "image/gif"),
             "webp" => (Image, "image/webp"),
             "avif" => (Image, "image/avif"),
-            "svg" => (Image, "image/svg+xml"),
             "bmp" => (Image, "image/bmp"),
             "ico" => (Image, "image/vnd.microsoft.icon"),
             "tif" | "tiff" => (Image, "image/tiff"),
@@ -68,17 +93,20 @@ fn format(path: &Path) -> Option<(Kind, &'static str)> {
     )
 }
 
-struct Asset {
-    file: Mutex<File>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileVersion {
     bytes: u64,
     modified: Option<SystemTime>,
-    mime: &'static str,
-    thumbnail_owner: Option<String>,
 }
 
-impl Asset {
+struct Source {
+    file: File,
+    version: FileVersion,
+}
+
+impl Source {
     fn open(path: &Path) -> io::Result<Self> {
-        let (_, mime) = format(path).ok_or(io::ErrorKind::InvalidInput)?;
+        format(path).ok_or(io::ErrorKind::InvalidInput)?;
         let mut options = OpenOptions::new();
         options.read(true);
         #[cfg(unix)]
@@ -92,18 +120,79 @@ impl Asset {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         Ok(Self {
-            file: Mutex::new(file),
-            bytes: metadata.len(),
-            modified: metadata.modified().ok(),
+            file,
+            version: FileVersion {
+                bytes: metadata.len(),
+                modified: metadata.modified().ok(),
+            },
+        })
+    }
+}
+
+enum Payload {
+    Original(Mutex<File>),
+    Preview(Bytes),
+}
+
+struct Asset {
+    payload: Payload,
+    bytes: u64,
+    version: FileVersion,
+    mime: &'static str,
+    thumbnail_owner: Option<String>,
+    page: Option<pdf_preview::Page>,
+}
+
+impl Asset {
+    fn prepare(path: &Path, source: Source, size: vector_preview::Size) -> io::Result<Self> {
+        Self::prepare_page(path, source, size, 0)
+    }
+
+    fn prepare_page(
+        path: &Path,
+        source: Source,
+        size: vector_preview::Size,
+        index: u32,
+    ) -> io::Result<Self> {
+        let (kind, mime) = format(path).ok_or(io::ErrorKind::InvalidInput)?;
+        let Source { file, version } = source;
+        let (rendered, page) = if matches!(kind, Kind::Pdf) {
+            let (bytes, page) = pdf_preview::render(file, version.bytes, index, size)?;
+            (bytes, Some(page))
+        } else if is_lumapaint(path) {
+            (lumapaint_preview::render(file, version.bytes, size)?, None)
+        } else if let Some(format) = vector_preview::Format::for_path(path) {
+            (
+                vector_preview::render(format, file, version.bytes, size)?,
+                None,
+            )
+        } else {
+            return Ok(Self {
+                payload: Payload::Original(Mutex::new(file)),
+                bytes: version.bytes,
+                version,
+                mime,
+                thumbnail_owner: None,
+                page: None,
+            });
+        };
+        let bytes = rendered.len() as u64;
+        Ok(Self {
+            payload: Payload::Preview(Bytes::from(rendered)),
+            bytes,
+            version,
             mime,
             thumbnail_owner: None,
+            page,
         })
     }
 
     fn read(&self, offset: u64, count: usize) -> io::Result<Bytes> {
+        let Payload::Original(file) = &self.payload else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
         let mut bytes = vec![0; count];
-        let mut file = self
-            .file
+        let mut file = file
             .lock()
             .map_err(|_| io::Error::other("Preview file lock failed"))?;
         file.seek(SeekFrom::Start(offset))?;
@@ -117,8 +206,14 @@ type Assets = Arc<Mutex<HashMap<Uuid, Arc<Asset>>>>;
 pub struct Lease {
     id: Uuid,
     assets: Assets,
-    bytes: u64,
-    modified: Option<SystemTime>,
+    version: FileVersion,
+    page: Option<pdf_preview::Page>,
+}
+
+impl Lease {
+    fn matches(&self, version: FileVersion, page: u32) -> bool {
+        self.version == version && self.page.map_or(0, |current| current.index) == page
+    }
 }
 
 impl Drop for Lease {
@@ -193,8 +288,8 @@ impl Server {
         let lease = Lease {
             id,
             assets: self.assets.clone(),
-            bytes: asset.bytes,
-            modified: asset.modified,
+            version: asset.version,
+            page: asset.page,
         };
         assets.insert(id, Arc::new(asset));
         Ok((lease, self.url(id)))
@@ -213,42 +308,120 @@ fn is_selected(document: &Document, path: &str) -> bool {
         })
 }
 
+async fn acquire_preview_slot(path: &Path) -> Option<tokio::sync::SemaphorePermit<'static>> {
+    static SLOTS: Semaphore = Semaphore::const_new(2);
+    if matches!(kind(path), Kind::Pdf | Kind::Vector | Kind::Project) {
+        SLOTS.acquire().await.ok()
+    } else {
+        None
+    }
+}
+
+enum MediaRequest {
+    Standard,
+    Pdf(Option<u32>),
+}
+
+#[derive(Serialize)]
+pub struct PdfMedia {
+    url: String,
+    page: pdf_preview::Page,
+}
+
 #[tauri::command]
 pub async fn viewer_media(
     app: AppHandle,
     window: WebviewWindow,
     path: String,
 ) -> Result<String, String> {
-    let label = window.label();
-    let document = app.state::<Browsers>().get(label)?;
+    publish_media(app, window, path, MediaRequest::Standard)
+        .await
+        .map(|(url, _)| url)
+}
+
+#[tauri::command]
+pub async fn viewer_pdf_page(
+    app: AppHandle,
+    window: WebviewWindow,
+    path: String,
+    page: Option<u32>,
+) -> Result<PdfMedia, String> {
+    if !matches!(kind(Path::new(&path)), Kind::Pdf) {
+        return Err("viewerUnavailable".into());
+    }
+    let (url, page) = publish_media(app, window, path, MediaRequest::Pdf(page)).await?;
+    Ok(PdfMedia {
+        url,
+        page: page.ok_or("viewerUnavailable")?,
+    })
+}
+
+async fn publish_media(
+    app: AppHandle,
+    window: WebviewWindow,
+    path: String,
+    request: MediaRequest,
+) -> Result<(String, Option<pdf_preview::Page>), String> {
+    let label = window.label().to_owned();
+    let (tab, document) = app.state::<Browsers>().tab(&label, None)?;
     let streams = app.state::<Streams>();
     streams
         .0
         .get_or_try_init(Server::start)
         .await
         .map_err(|_| "viewerUnavailable")?;
+    let permit = acquire_preview_slot(Path::new(&path)).await;
     tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
         {
             let document = document.lock().map_err(|_| "viewerUnavailable")?;
             if !is_selected(&document, &path) {
                 return Err("missing".into());
             }
         }
-        let asset = Asset::open(Path::new(&path)).map_err(|_| "viewerUnavailable")?;
-        let mut document = document.lock().map_err(|_| "viewerUnavailable")?;
-        if !is_selected(&document, &path) {
-            return Err("missing".into());
-        }
+        let source = Source::open(Path::new(&path)).map_err(|_| "viewerUnavailable")?;
         let streams = app.state::<Streams>();
         let server = streams.0.get().ok_or("viewerUnavailable")?;
+        let index = {
+            let document = document.lock().map_err(|_| "viewerUnavailable")?;
+            if !app.state::<Browsers>().is_active(&label, &tab) || !is_selected(&document, &path) {
+                return Err("missing".into());
+            }
+            let lease = document.viewer_lease.as_ref();
+            let index = match request {
+                MediaRequest::Standard => 0,
+                MediaRequest::Pdf(page) => page.unwrap_or_else(|| {
+                    lease
+                        .filter(|lease| lease.version == source.version)
+                        .and_then(|lease| lease.page)
+                        .map_or(0, |last| last.index)
+                }),
+            };
+            if let Some(lease) = lease.filter(|lease| lease.matches(source.version, index)) {
+                return Ok((server.url(lease.id), lease.page));
+            }
+            index
+        };
+        let asset = Asset::prepare_page(
+            Path::new(&path),
+            source,
+            vector_preview::Size::Viewer,
+            index,
+        )
+        .map_err(|_| "viewerUnavailable")?;
+        let mut document = document.lock().map_err(|_| "viewerUnavailable")?;
+        if !app.state::<Browsers>().is_active(&label, &tab) || !is_selected(&document, &path) {
+            return Err("missing".into());
+        }
         if let Some(lease) = &document.viewer_lease {
-            if lease.bytes == asset.bytes && lease.modified == asset.modified {
-                return Ok(server.url(lease.id));
+            if lease.matches(asset.version, index) {
+                return Ok((server.url(lease.id), lease.page));
             }
         }
         let (lease, url) = server.publish(asset, None)?;
+        let page = lease.page;
         document.viewer_lease = Some(lease);
-        Ok(url)
+        Ok((url, page))
     })
     .await
     .map_err(|_| "viewerUnavailable".to_owned())?
@@ -260,13 +433,30 @@ pub struct ThumbnailSource {
     token: String,
 }
 
-fn thumbnail_available(document: &Document, path: &str) -> bool {
-    matches!(document.mode.as_str(), "viewer" | "viewerGrid")
+#[derive(Clone, Copy)]
+enum ThumbnailView {
+    Gallery,
+    Inspector(&'static str),
+    Column,
+}
+
+fn thumbnail_available(document: &Document, path: &str, view: ThumbnailView) -> bool {
+    let selected = document.selection.as_slice() == [path];
+    let visible = match view {
+        ThumbnailView::Gallery => {
+            matches!(document.mode.as_str(), "grid" | "viewer" | "viewerGrid")
+        }
+        ThumbnailView::Inspector(presentation) => selected && document.inspector == presentation,
+        ThumbnailView::Column => selected && document.mode == "columns",
+    };
+    visible
         && document.entries.iter().any(|entry| {
             entry.path == path
                 && entry.kind == "file"
                 && (document.hidden || !entry.hidden)
-                && matches!(entry.viewer_kind, Kind::Image | Kind::Video)
+                && (entry.viewer_kind.is_image()
+                    || (!matches!(view, ThumbnailView::Inspector(_))
+                        && matches!(entry.viewer_kind, Kind::Video)))
         })
 }
 
@@ -275,30 +465,52 @@ pub async fn viewer_thumbnail(
     app: AppHandle,
     window: WebviewWindow,
     path: String,
+    inspector: Option<bool>,
+    column: Option<bool>,
 ) -> Result<ThumbnailSource, String> {
-    let owner = window.label().to_owned();
-    let document = app.state::<Browsers>().get(&owner)?;
+    let label = window.label().to_owned();
+    let owner = windows::owner(&label).to_owned();
+    let view = if owner != label {
+        ThumbnailView::Inspector("floating")
+    } else if column.unwrap_or(false) {
+        ThumbnailView::Column
+    } else if inspector.unwrap_or(false) {
+        ThumbnailView::Inspector("docked")
+    } else {
+        ThumbnailView::Gallery
+    };
+    let (tab, document) = app.state::<Browsers>().tab(&owner, None)?;
     let streams = app.state::<Streams>();
     streams
         .0
         .get_or_try_init(Server::start)
         .await
         .map_err(|_| "viewerUnavailable")?;
+    let permit = acquire_preview_slot(Path::new(&path)).await;
     tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        let browsers = app.state::<Browsers>();
+        let available = |document: &Document| thumbnail_available(document, &path, view);
         {
             let document = document.lock().map_err(|_| "viewerUnavailable")?;
-            if !thumbnail_available(&document, &path) {
+            if !available(&document) {
                 return Err("missing".into());
             }
         }
-        let asset = Asset::open(Path::new(&path)).map_err(|_| "viewerUnavailable")?;
+        let source = Source::open(Path::new(&path)).map_err(|_| "viewerUnavailable")?;
+        let size = match view {
+            ThumbnailView::Column => vector_preview::Size::Column,
+            _ => vector_preview::Size::Thumbnail,
+        };
+        let asset =
+            Asset::prepare(Path::new(&path), source, size).map_err(|_| "viewerUnavailable")?;
         let document = document.lock().map_err(|_| "viewerUnavailable")?;
-        if !thumbnail_available(&document, &path) {
+        if !browsers.is_active(&owner, &tab) || !available(&document) {
             return Err("missing".into());
         }
         let streams = app.state::<Streams>();
         let server = streams.0.get().ok_or("viewerUnavailable")?;
-        let (lease, url) = server.publish(asset, Some(&owner))?;
+        let (lease, url) = server.publish(asset, Some(&label))?;
         let token = lease.id.to_string();
         // A closed WebView may not get a chance to release its decoder source.
         tauri::async_runtime::spawn(async move {
@@ -407,6 +619,10 @@ fn serve(request: Request<Incoming>, host: &str, assets: &Assets) -> Response<Bo
     let mime = asset.mime;
     let body = if request.method() == Method::HEAD || start == end {
         empty()
+    } else if let Payload::Preview(bytes) = &asset.payload {
+        Full::new(bytes.slice(start as usize..end as usize))
+            .map_err(|never| match never {})
+            .boxed_unsync()
     } else {
         let chunks = stream::try_unfold((asset, start), move |(asset, offset)| async move {
             if offset == end {
@@ -458,7 +674,13 @@ mod tests {
             let path = root.path().join("sound.WAV");
             std::fs::write(&path, b"0123456789").unwrap();
             let server = Server::start().await.unwrap();
-            let (lease, url) = server.publish(Asset::open(&path).unwrap(), None).unwrap();
+            let asset = Asset::prepare(
+                &path,
+                Source::open(&path).unwrap(),
+                vector_preview::Size::Viewer,
+            )
+            .unwrap();
+            let (lease, url) = server.publish(asset, None).unwrap();
             let client = reqwest::Client::builder().no_proxy().build().unwrap();
             let partial = client
                 .get(&url)
@@ -485,6 +707,45 @@ mod tests {
                 client.get(&url).send().await.unwrap().status(),
                 StatusCode::NOT_FOUND
             );
+        });
+    }
+    #[test]
+    fn vector_thumbnail_urls_serve_png_bytes_instead_of_the_original_svg() {
+        tauri::async_runtime::block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("Curves.SVG");
+            let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16">
+                <path d="M0 0 Q16 28 32 0" fill="none" stroke="blue" stroke-width="1"/>
+            </svg>"#;
+            std::fs::write(&path, svg).unwrap();
+            assert!(matches!(kind(&path), Kind::Vector));
+            let asset = Asset::prepare(
+                &path,
+                Source::open(&path).unwrap(),
+                vector_preview::Size::Thumbnail,
+            )
+            .unwrap();
+            let server = Server::start().await.unwrap();
+            let (lease, url) = server.publish(asset, Some("main")).unwrap();
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let response = client
+                .get(&url)
+                .header(header::RANGE, "bytes=0-7")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+            assert_eq!(
+                response.bytes().await.unwrap().as_ref(),
+                b"\x89PNG\r\n\x1a\n"
+            );
+            drop(lease);
+            assert_eq!(
+                client.head(&url).send().await.unwrap().status(),
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(std::fs::read(path).unwrap(), svg);
         });
     }
 }

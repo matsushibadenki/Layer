@@ -1,4 +1,4 @@
-use crate::{viewer::Kind, windows::Browsers};
+use crate::windows::Browsers;
 use serde::Deserialize;
 use tauri::{Manager, WebviewWindow};
 
@@ -30,7 +30,7 @@ pub fn set_image_pinch_region(
         && document
             .entries
             .iter()
-            .any(|item| item.path == path && matches!(item.viewer_kind, Kind::Image))
+            .any(|item| item.path == path && item.viewer_kind.is_image())
     {
         document.image_pinch_region = Some(region);
     }

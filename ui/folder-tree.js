@@ -1,4 +1,5 @@
 import { icon } from './icons.js';
+import { playMotion } from './motion.js';
 
 export function createFolderTree({ label, attr, separator, navigate }) {
   const pane = document.createElement('aside');
@@ -109,6 +110,7 @@ export function createFolderTree({ label, attr, separator, navigate }) {
       if (row.key !== state.path) load(state, row.key, true);
     } else state.expanded.delete(row.key);
     draw({ focus: true });
+    playMotion(list, 'settle');
   }
 
   function itemIndex(target) {

@@ -106,7 +106,7 @@ export function layoutControls(app, invoke, demo, notify) {
       const max = Math.max(min, Math.min(limit, panel.parentElement.clientWidth / 2));
       return { key, width: panel.getBoundingClientRect().width, min, max };
     }
-    const columns = key === 'column' ? [...panel.parentElement.children] : [];
+    const columns = key === 'column' ? [...panel.parentElement.querySelectorAll(':scope > [data-folder]')] : [];
     const other = key === 'sidebar' ? '.inspector' : '.sidebar';
     const opposite = app.querySelector('.workspace > ' + other);
     const available = key === 'column' ? 1800 : app.querySelector('.workspace').clientWidth -

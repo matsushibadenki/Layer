@@ -1,7 +1,10 @@
 import { icon } from './icons.js';
-import { syncImageViewport } from './image-viewport.js';
+import { playMotion } from './motion.js';
+import { resetImageViewport, syncImageViewport } from './image-viewport.js';
 
-export const viewerGlyphs = { image: 'pictures', video: 'movie', audio: 'music' };
+export const viewerGlyphs = { image: 'pictures', vector: 'pictures', project: 'pictures', pdf: 'file', video: 'movie', audio: 'music' };
+
+export function viewerIsImage(kind) { return ['image', 'vector', 'project', 'pdf'].includes(kind); }
 
 export function viewerListing(items, state, { escape, attr, label, button, row, date, size }) {
   const index = items.findIndex(item => state.selection.length === 1 && item.path === state.selection[0]);
@@ -21,8 +24,9 @@ export function viewerListing(items, state, { escape, attr, label, button, row, 
   }
 
   const kind = selected.viewer_kind;
+  const image = viewerIsImage(kind);
   const path = selected.path;
-  const labelKey = { image: 'viewerImage', video: 'viewerVideo', audio: 'viewerAudio' }[kind] || selected.kind;
+  const labelKey = { image: 'viewerImage', vector: 'viewerVector', project: 'viewerProject', pdf: 'viewerPdf', video: 'viewerVideo', audio: 'viewerAudio' }[kind] || selected.kind;
   const open = '<button class="ai-control" type="button" data-action="open" data-value="' + attr(path) + '">' +
     label('open') + '</button>';
   const details = '<div class="viewer-details"><span>' + label(labelKey) + (selected.bytes == null ? '' : ' · ' + escape(size(selected.bytes))) +
@@ -30,7 +34,7 @@ export function viewerListing(items, state, { escape, attr, label, button, row, 
   const status = '<p class="viewer-message" role="status" data-error="' + label('viewerUnavailable') + '">' +
     label('loading') + '</p>';
   let content;
-  if (kind === 'image') {
+  if (image) {
     content = '<img class="viewer-media" alt="' + attr(selected.name) + '" draggable="false">' + status;
   } else if (kind === 'video') {
     content = '<video class="viewer-media" controls playsinline preload="metadata" aria-label="' + attr(selected.name) + '"></video>' + status;
@@ -43,10 +47,15 @@ export function viewerListing(items, state, { escape, attr, label, button, row, 
     content = '<div class="viewer-file">' + icon(selected.kind) +
       (selected.kind === 'folder' ? '' : '<p>' + label('viewerFileInfo') + '</p>') + '</div>';
   }
-  const key = JSON.stringify([path, selected.modified, selected.bytes, kind, state.preview]);
-  const body = '<div class="viewer-surface' + (kind === 'image' ? ' image-viewport' : '') + '" data-state="' + (viewerGlyphs[kind] ? 'loading' : 'ready') +
+  const pages = kind === 'pdf' ? '<div class="pdf-page-controls" role="group" aria-label="' + label('pdfPages') + '" hidden>' +
+    '<button type="button" class="tool" data-pdf-step="-1" title="' + label('previousPage') + '" aria-label="' + label('previousPage') +
+    '">' + icon('back') + '</button><span role="status"></span>' +
+    '<button type="button" class="tool" data-pdf-step="1" title="' + label('nextPage') + '" aria-label="' + label('nextPage') +
+    '">' + icon('forward') + '</button></div>' : '';
+  const key = JSON.stringify([path, selected.modified, selected.bytes, selected.permissions?.version, kind, state.preview]);
+  const body = '<div class="viewer-surface' + (image ? ' image-viewport' : '') + '" data-state="' + (viewerGlyphs[kind] ? 'loading' : 'ready') +
     '" data-viewer-path="' + attr(path) + '">' +
-    content + '</div>' + details;
+    content + '</div>' + pages + details;
   return '<div class="entries viewer">' + header + pane(body, key) + strip + '</div>';
 }
 
@@ -62,11 +71,59 @@ export function loadViewerMedia(viewer, invoke) {
     surface.dataset.state = 'error';
     message.textContent = message.dataset.error;
   };
-  media.addEventListener(media.tagName === 'IMG' ? 'load' : 'loadedmetadata', () => { surface.dataset.state = 'ready'; }, { once: true });
+  const pages = surface.parentElement.querySelector('.pdf-page-controls');
+  if (pages) {
+    loadPdfPage(surface, media, pages, invoke, fail);
+    return;
+  }
+  media.addEventListener(media.tagName === 'IMG' ? 'load' : 'loadedmetadata', () => {
+    surface.dataset.state = 'ready';
+    playMotion(media, 'content');
+  }, { once: true });
   media.addEventListener('error', fail, { once: true });
   invoke('viewer_media', { path: surface.dataset.viewerPath }).then(url => {
     if (surface.isConnected) media.src = url;
   }).catch(fail);
+}
+
+function loadPdfPage(surface, media, controls, invoke, fail) {
+  const [previous, next] = controls.querySelectorAll('button');
+  const status = controls.querySelector('[role=status]');
+  const format = new Intl.NumberFormat(document.documentElement.lang);
+  let index = 0;
+  let busy = false;
+
+  async function show(page) {
+    if (busy) return;
+    busy = true;
+    try {
+      const result = await invoke('viewer_pdf_page', { path: surface.dataset.viewerPath, page });
+      if (!surface.isConnected) return;
+      media.src = result.url;
+      await media.decode();
+      if (!surface.isConnected) return;
+      index = result.page.index;
+      const count = result.page.count;
+      status.textContent = format.format(index + 1) + ' / ' + format.format(count);
+      const focused = document.activeElement;
+      previous.disabled = index === 0;
+      next.disabled = index >= count - 1;
+      controls.hidden = count < 2;
+      if (focused === previous && previous.disabled) next.focus({ preventScroll: true });
+      if (focused === next && next.disabled) previous.focus({ preventScroll: true });
+      surface.dataset.state = 'ready';
+      resetImageViewport(surface);
+      playMotion(media, 'content');
+    } catch {
+      fail();
+    } finally {
+      busy = false;
+    }
+  }
+
+  previous.addEventListener('click', () => show(index - 1));
+  next.addEventListener('click', () => show(index + 1));
+  show(null);
 }
 
 export function updateViewerListing(current, markup) {
@@ -75,7 +132,10 @@ export function updateViewerListing(current, markup) {
   const replacement = template.content.firstElementChild;
   const priorStage = current.querySelector('.viewer-stage');
   const nextStage = replacement.querySelector('.viewer-stage');
-  if (priorStage.dataset.viewerKey !== nextStage.dataset.viewerKey) priorStage.replaceWith(nextStage);
+  if (priorStage.dataset.viewerKey !== nextStage.dataset.viewerKey) {
+    priorStage.replaceWith(nextStage);
+    if (!nextStage.querySelector('.viewer-media')) playMotion(nextStage, 'view');
+  }
   const scroll = current.querySelector('.viewer-strip').scrollLeft;
   const active = document.activeElement;
   const arrow = active?.matches('[data-action="viewerStep"]') ? [...current.querySelectorAll('[data-action="viewerStep"]')].indexOf(active) : -1;

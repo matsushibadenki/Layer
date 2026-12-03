@@ -15,6 +15,8 @@ struct BrowserTabs {
     active: String,
     tab_bar_visible: bool,
     folder_tree_visible: bool,
+    submenus_hidden: bool,
+    restore_floating_inspector: bool,
     documents: HashMap<String, Doc>,
 }
 
@@ -25,6 +27,8 @@ impl BrowserTabs {
             active: id.clone(),
             tab_bar_visible: true,
             folder_tree_visible: false,
+            submenus_hidden: false,
+            restore_floating_inspector: false,
             documents: HashMap::from([(id, Arc::new(Mutex::new(document)))]),
         }
     }
@@ -168,6 +172,41 @@ pub fn folder_tree_visibility(
         browser.folder_tree_visible = !browser.folder_tree_visible;
     }
     Ok(browser.folder_tree_visible)
+}
+
+#[tauri::command]
+pub fn file_submenus_visibility(
+    app: AppHandle,
+    window: WebviewWindow,
+    browsers: tauri::State<'_, Browsers>,
+    toggle: bool,
+) -> Result<bool, String> {
+    let label = window.label();
+    let (hidden, restore_inspector) = {
+        let registry = browsers.documents.lock().map_err(|e| e.to_string())?;
+        let browser = registry.get(label).ok_or("missing")?;
+        (browser.submenus_hidden, browser.restore_floating_inspector)
+    };
+    if !toggle {
+        return Ok(hidden);
+    }
+
+    let hiding = !hidden;
+    let mut restore_on_expand = false;
+    if let Some(inspector) = app.get_webview_window(&format!("inspector-{label}")) {
+        if hiding && inspector.is_visible().map_err(|e| e.to_string())? {
+            inspector.hide().map_err(|e| e.to_string())?;
+            restore_on_expand = true;
+        } else if !hiding && restore_inspector {
+            inspector.show().map_err(|e| e.to_string())?;
+        }
+    }
+
+    let mut registry = browsers.documents.lock().map_err(|e| e.to_string())?;
+    let browser = registry.get_mut(label).ok_or("missing")?;
+    browser.submenus_hidden = hiding;
+    browser.restore_floating_inspector = restore_on_expand;
+    Ok(hiding)
 }
 
 #[tauri::command]

@@ -30,7 +30,7 @@ let inspector = 'docked';
 
 export async function demoInvoke(command, { action, value, targets, path: folder } = {}) {
   if (command === 'list_tree_folders') return entries(folder).filter(item => item.kind === 'folder');
-  if (command === 'viewer_media' || command === 'viewer_thumbnail') throw 'viewerUnavailable';
+  if (['viewer_media', 'viewer_pdf_page', 'viewer_thumbnail'].includes(command)) throw 'viewerUnavailable';
   const current = history[index];
   if (action === 'navigate' || action === 'open' || action === 'go') {
     if (action === 'open' && entries(current).find(item => item.path === value)?.kind !== 'folder') throw 'unsupported';

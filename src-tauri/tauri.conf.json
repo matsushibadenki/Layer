@@ -10,7 +10,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": "all", "resources": ["notices/skia/", "notices/pdf/"],
     "linux": { "deb": { "recommends": ["gstreamer1.0-plugins-good", "gstreamer1.0-libav"] } }, "icon": ["icons/icon.png", "icons/icon.ico", "icons/icon.icns"]
   }
 }

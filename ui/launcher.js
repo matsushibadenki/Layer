@@ -1,4 +1,5 @@
 import { icon, folderIcon } from './icons.js';
+import { playMotion } from './motion.js';
 
 export function createLauncher({ invoke, demo, label, attr, render, navigate }) {
   let state = { visible: true, items: [], home: '/Home' };
@@ -63,6 +64,7 @@ export function createLauncher({ invoke, demo, label, attr, render, navigate }) 
       if (demo) try { localStorage.setItem(demoKey, JSON.stringify(state)); } catch {}
     }
     render();
+    if (name === 'pinMenu' && menu) playMotion(document.querySelector('.rail-menu'), 'popup');
   }
   function dismiss() {
     if (!menu) return;

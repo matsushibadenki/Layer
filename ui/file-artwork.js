@@ -1,6 +1,6 @@
 // Adapted from the file categories and document artwork in FTP-client.
 const extensions = {
-  image: 'jpg jpeg png apng gif webp avif svg heic heif tif tiff bmp ico raw psd ai',
+  image: 'jpg jpeg png apng gif webp avif svg svgz heic heif tif tiff bmp ico raw psd ai',
   video: 'mp4 mov m4v avi mkv webm ogv mpg mpeg wmv',
   audio: 'mp3 wav aac flac ogg oga opus m4a aiff wma',
   archive: 'zip tar gz tgz bz2 xz 7z rar dmg pkg iso',
@@ -30,7 +30,7 @@ export function fileArtwork(item) {
   const name = item.name.toLowerCase();
   const dot = name.lastIndexOf('.');
   const extension = dot > 0 ? name.slice(dot + 1) : '';
-  const category = media.has(item.viewer_kind) ? item.viewer_kind :
+  const category = item.viewer_kind === 'project' ? 'image' : media.has(item.viewer_kind) ? item.viewer_kind :
     codeNames.has(name) ? 'code' :
     /^(readme|license|changelog|authors)(\..*)?$/.test(name) ? 'document' :
     categories.get(extension) ?? 'generic';

@@ -2,6 +2,8 @@
 
 mod ai;
 mod color_label;
+mod conversion;
+mod ffmpeg;
 mod filesystem;
 mod fonts;
 mod google_drive;
@@ -9,10 +11,13 @@ mod image_pinch;
 mod item_actions;
 mod launcher;
 mod local_path;
+mod lumapaint_preview;
 mod media;
+mod pdf_preview;
 mod permissions;
 mod preferences;
 mod transfer;
+mod vector_preview;
 mod viewer;
 #[cfg(target_os = "linux")]
 mod volume_move;
@@ -860,23 +865,32 @@ fn main() {
         .manage(google_drive::GoogleState::default())
         .manage(viewer::Streams::default())
         .manage(ai::AiState::default())
+        .manage(conversion::State::new(ffmpeg::Ffmpeg::default()))
         .invoke_handler(tauri::generate_handler![
             snapshot,
             dispatch,
             preferences::open_preferences,
             preferences::fit_preferences_window,
+            conversion::conversion_settings,
+            conversion::set_conversion_auto_download,
+            conversion::install_conversion_engine,
+            conversion::save_conversion_preset,
+            conversion::delete_conversion_preset,
+            conversion::convert_media_file,
             item_actions::open_with,
             item_actions::share_items,
             windows::new_file_window,
             windows::new_file_tab,
             windows::file_tab_bar_visibility,
             windows::folder_tree_visibility,
+            windows::file_submenus_visibility,
             filesystem::list_tree_folders,
             windows::activate_file_tab,
             windows::close_file_tab,
             windows::open_ai_window,
             windows::begin_file_drag,
             viewer::viewer_media,
+            viewer::viewer_pdf_page,
             image_pinch::set_image_pinch_region,
             viewer::viewer_thumbnail,
             viewer::release_viewer_thumbnail,

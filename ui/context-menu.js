@@ -1,4 +1,5 @@
 import { icon } from './icons.js';
+import { playMotion } from './motion.js';
 
 // The popup lives outside the file list so a directory notification can redraw rows.
 let active;
@@ -100,6 +101,7 @@ export function showContextMenu(event, items, title, anchor, notify) {
     menu.style.left = Math.max(4, Math.min(x, innerWidth - menu.offsetWidth - 4)) + 'px';
     menu.style.top = Math.max(4, Math.min(y, innerHeight - menu.offsetHeight - 4)) + 'px';
     buttons()[index]?.focus({ preventScroll: true });
+    playMotion(menu, 'popup');
   }
   function previous() { if (pages.length) page(...pages.pop()); }
   menu.onkeydown = e => {

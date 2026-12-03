@@ -2,7 +2,10 @@ import { folderIcon } from './folder-icons.js';
 export { folderIcon, colorLabels } from './folder-icons.js';
 
 const paths = {
+  parentFolder: '<path d="M12 20V5m-6 6 6-6 6 6"/>',
+  submenus: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 5v14m8-14v14M8 14h8m-3-5-2 2 2 2"/>',
   newWindow: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 9h18m-9 2v6m-3-3h6"/>',
+  convert: '<path d="M4 7h15m-4-4 4 4-4 4M20 17H5m4-4-4 4 4 4"/>',
   folderTree: '<path d="M5 5v13h5M5 9h5m5-3h5v5h-8V5h3zm0 9h5v5h-8v-6h3z"/><circle cx="5" cy="4" r="1"/>',
   toggleTabs: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18M9 5v5m6-5v5"/>',
   expand: '<path d="M3 12h18M7 8l-4 4 4 4m10-8 4 4-4 4"/>',
@@ -55,7 +58,7 @@ const paths = {
   sidebar: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>'
 };
 
-export function icon(name) {
+export function icon(name, viewBox = '0 0 24 24') {
   if (name === 'folder') return folderIcon();
-  return '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">' + (paths[name] || paths.file) + '</svg>';
+  return '<svg aria-hidden="true" viewBox="' + viewBox + '" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">' + (paths[name] || paths.file) + '</svg>';
 }

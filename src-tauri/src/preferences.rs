@@ -42,9 +42,17 @@ pub async fn open_preferences(
     if is_browser(window.label()) {
         *state.0.lock().map_err(|_| "missing")? = Some(window.label().to_owned());
     }
-    let section = section
-        .as_deref()
-        .filter(|s| ["theme", "language", "ai", "server", "launcher"].contains(s));
+    let section = section.as_deref().filter(|s| {
+        [
+            "theme",
+            "language",
+            "ai",
+            "server",
+            "launcher",
+            "conversion",
+        ]
+        .contains(s)
+    });
     let bookmark = bookmark_id.as_deref().filter(|value| {
         !value.is_empty()
             && value.encode_utf16().count() <= 4096

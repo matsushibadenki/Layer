@@ -18,7 +18,7 @@ On Debian 12 or Ubuntu 24.04, install the desktop libraries and build tools firs
 
 ```sh
 sudo apt update
-sudo apt install build-essential pkg-config perl libgtk-3-dev libwebkit2gtk-4.1-dev \
+sudo apt install build-essential pkg-config perl libgtk-3-dev libwebkit2gtk-4.1-dev libgl1-mesa-dev libx11-dev \
   libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libglib2.0-bin xdg-utils \
   gstreamer1.0-plugins-good gstreamer1.0-libav
 cargo run --locked --manifest-path src-tauri/Cargo.toml -- .
@@ -42,20 +42,89 @@ On macOS, Layer opens protected locations such as Desktop, Documents and Downloa
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Preview files          | Select **Image Viewer** next to **Column view**. Choose a file from the thumbnail strip or use the left and right arrow keys. **Image Viewer Grid** shows the folder as thumbnails. Use the bottom-right slider in either view to resize thumbnails. Each view saves its size separately. Double-click a file or press **Enter** to inspect it in the viewer. Pinch over the main image to zoom and drag the enlarged image to pan. The viewer plays supported video and audio and previews small text files. Open other formats in their default app. |
 | Enter a path           | Click the last name in the bottom breadcrumb or press **Ctrl/Cmd+L**. Enter opens the folder. Escape cancels. An invalid path stays in the field for editing.                                                                                                                                                                                                                                                                                                                                                                                          |
-| Search and navigate    | **Ctrl/Cmd+F** searches the current folder. **Alt+Left/Right** follows history and **Alt+Up** opens the parent folder. Click an earlier breadcrumb to jump to that level.                                                                                                                                                                                                                                                                                                                                                                              |
+| Search and navigate    | **Ctrl/Cmd+F** searches the current folder. **Alt+Left/Right** follows history and the **Up** button or **Alt+Up** opens the parent folder. Click an earlier breadcrumb to jump to that level.                                                                                                                                                                                                                                                                                                                                                                              |
 | Change the view        | Use the toolbar to switch between icons, a sortable list and columns. Drag the boundaries to resize columns, sidebar or inspector. Double-click a boundary to reset it, or focus it and use the arrow keys.                                                                                                                                                                                                                                                                                                                                            |
 | Browse the folder tree | Toggle **Folder Tree** after the view buttons. Use the chevrons to expand folders, or select a folder to open it in the pane on the right. Drag the divider to resize the tree. The right pane keeps its selected view.                                                                                                                                                                                                                                                                                                                                |
 | Adjust the file list   | Drag the right edge of a heading to resize its column, or double-click the divider to fit the visible content. Right-click or Control-click a heading to show or hide Name, Modified, Size, Kind and Color Label. Keep at least one column visible. Layer saves the visible columns and their widths. Click a heading to sort by it and click again to reverse the order. The chevron shows the current direction.                                                                                                                                     |
 | File permissions       | Show **Permissions** from the list header menu. From an item’s menu, use **Change Permissions…** to edit owner, group and other access on Linux and macOS. On Windows, the column and editor show the read-only attribute of regular files.                                                                                                                                                                                                                                                                                                            |
-| Resize icons           | In icon view, the footer slider changes icon size from 24 to 128 px. Spacing scales with the icons. Names use up to two lines and align beneath the icons.                                                                                                                                                                                                                                                                                                                                                                                             |
-| Inspect an item        | Select an item for its type, location, modification time and size. The inspector previews small UTF-8 text files and can float in its own window or dock at the right.                                                                                                                                                                                                                                                                                                                                                                                 |
+| Resize icons           | In icon view, the footer slider changes icon size from 24 to 128 px. Spacing scales with the icons. Files with preview artwork show thumbnails. Names use up to two lines.                                                                                                                                                                                                                                                                                                                                                                                             |
+| Inspect an item        | Select an item for its type, location, modification time and size. The inspector can float or dock at the right. In column view, selecting a file shows a larger preview in the next column, even with the inspector open.                                                                                                                                                                                                                                                                                                                                                                                 |
 | Select and edit        | **Cmd+click** on macOS or **Ctrl+click** on Linux and Windows toggles an item, **Shift+click** selects a range and **Ctrl/Cmd+A** selects all visible results. Use **Ctrl/Cmd+Shift+N** to create a folder, **F2** to rename and **F5** to refresh. Right-click an item (Control-click on macOS) for file actions.                                                                                                                                                                                                                                     |
 | File and folder menu   | Open with an application, reveal the enclosing folder, get info, rename, duplicate, compress to ZIP, make an alias, preview, copy, share or move to Trash. The menu includes color labels, copying pathnames and opening a terminal. ZIP and Duplicate choose an unused name in the same folder.                                                                                                                                                                                                                                                       |
 | Copy or move           | Use **Ctrl/Cmd+C**, **X** and **V** within Layer. Open a second window with **Ctrl/Cmd+N**. Drag onto a folder or empty space in its listing to copy. Hold **Shift** when dropping to move. Linux also supports moving between filesystems with Shift-drag or cut and paste.                                                                                                                                                                                                                                                                           |
 | Customize the toolbar  | Right-click it or open **File actions (…) → Customize toolbar** to add, remove or reorder controls, the search field and spacers. The arrangement is shared by file windows.                                                                                                                                                                                                                                                                                                                                                                           |
 | Set up the launcher    | Use **+** at the bottom of the left rail to pin a folder or application. Set the top Home button’s destination in **Settings → Launcher**. The toolbar’s launcher button shows or hides the rail.                                                                                                                                                                                                                                                                                                                                                      |
 
+The toolbar button next to the launcher hides and restores the launcher,
+favorites, folder tree, inspector and breadcrumb bar together. Visible tabs
+stay available while the panels are hidden.
+
 Each file window has its own location, selection and history. Native filesystem notifications refresh the current directory and the directories shown in column view after external edits. Background updates preserve the search and path input. If the current directory disappears, Layer opens the nearest existing parent. Use **F5** on mounts that do not deliver change notifications. If a batch copy or move meets an existing name, Layer preserves the destination and keeps the unfinished items available for another paste.
+
+### Interface motion
+
+Layer bundles Anime.js 5.0.0 for navigation, panel changes, menus, dialogs and
+button feedback. In **Settings → Appearance**, turn animations off or change
+their speed from 0.5× to 2×. The operating system's reduced-motion preference
+turns off these effects. [Anime.js release](https://github.com/juliangarnier/anime/releases/tag/v5.0.0) · [MIT license](ui/vendor/anime-LICENSE.md)
+
+### Media conversion
+
+Select a local audio, video or image file and choose a preset from the
+**Convert** button in the inspector. **Convert** is also available in the file's
+context menu. Video files can use audio presets to extract the audio track.
+Results are saved next to the original. Layer adds a numeric suffix if the
+output name is already taken.
+
+Use **Settings → Media Conversion** to download FFmpeg, turn on automatic
+download at the first conversion, or add, edit and delete presets. Available
+settings depend on the output format and include resolution, frame rate, quality,
+encoding speed, audio bitrate, sample rate, channels and metadata. Still-image
+presets write one frame of an animated input.
+
+Layer downloads a pinned FFmpeg build directly from [binmgr's release page](https://github.com/binmgr/ffmpeg/releases/tag/v9.1)
+and verifies its SHA-256 before installation. Builds are selected for Linux,
+macOS and Windows on x64 and ARM64. FFmpeg runs as a separate executable from
+Layer's application data directory. The pinned macOS ARM64 binary reports
+`--enable-nonfree`. This build is unsuitable for redistribution. Use a
+redistributable engine for a public release. [FFmpeg license details](https://ffmpeg.org/doxygen/trunk/md_LICENSE.html)
+
+The Rust conversion service owns presets, file validation and output naming.
+The `Engine` trait provides readiness and an encoder, and `PreparedEngine`
+writes to a staged output path. An in-process engine can implement these traits
+and be registered in `main.rs`. Both entry points use the same presets and
+output handling.
+
+### PDF previews
+
+Open a local PDF in **Image Viewer** or choose **Quick Look** from its context
+menu. Use the arrows below the page to browse a multipage document. Thumbnails,
+the inspector and the file preview in column view show the first page. Layer
+renders PDF pages locally in Rust using Hayro. The preview accepts PDFs up to
+64 MiB. PDFs that require a password prompt open in an external PDF reader.
+
+### Vector previews
+
+Open a local SVG or compressed SVG (SVGZ) in **Image Viewer**, or use **Quick Look**
+from its context menu. The viewer strip and **Image Viewer Grid** show thumbnails.
+Layer renders the artboard as a transparent PNG in Rust, using LumaPaint's
+normalized-SVG approach. Skia draws supported scenes. The compatibility renderer
+handles features such as masks and filters. Linked resources are skipped.
+The preview accepts up to 4 MiB of SVG source, including after SVGZ decompression.
+
+Select a local image, vector file or LumaPaint document to display artwork in
+the docked or floating **Inspector**. The inspector and thumbnail views share
+the same preview pipeline.
+
+Native `.lumapaint` previews handle the saved active page in the JSON format and
+the visible layers of tiled projects. SVG layers retain their saved artwork.
+Tiled previews read the visible pixel tiles on demand and use their layer blend,
+opacity and masks. Editable brush strokes use simplified outlines. Editor-only
+effects and page switching are outside this preview.
+
+The preview format adapter and renderer live in `src-tauri/src/vector_preview.rs`.
+The viewer serves the rendered PNG through its existing preview URLs. The first
+build downloads the matching [rust-skia binary archive](https://github.com/rust-skia/skia-binaries/releases/tag/0.153.3).
 
 ### Folder icons and color labels
 
@@ -71,7 +140,7 @@ The path field accepts absolute paths, paths relative to the current folder, `~/
 
 ## Appearance and language
 
-Open the separate Settings window from the toolbar or with **Ctrl/Cmd+,**. Preferences apply across windows. Choose light, dark or system appearance, text size from 11 to 20 px, font family and weight. System families offer regular and bold. The bundled Noto catalog supports weights from 100 to 900.
+Open the separate Settings window from the toolbar or with **Ctrl/Cmd+,**. Preferences apply across windows. Choose System, Light, Dark or Paper appearance. Paper pairs a fine-grained ivory surface with a graphite launcher. You can also adjust text size from 11 to 20 px, font family and weight. System families offer regular and bold. The bundled Noto catalog supports weights from 100 to 900.
 
 Selecting Noto Sans or Noto Serif downloads the font for the active interface language on first use. The desktop app verifies the size and SHA-256 checksum before caching it. Downloads can be retried from Settings. [Noto font license](ui/Noto-LICENSE.txt)
 
@@ -117,7 +186,11 @@ Debian 12 ARM64 has been tested on a virtual display for startup, folder creatio
 - 🟢 [Done] Three file views, search and history, independent windows, drag and drop, batch transfers, local color labels and Linux Trash integration.
 - 🟢 [Done] Configurable toolbar and launcher, resizable panels and columns, detachable inspector, appearance settings and three interface languages.
 - 🟢 [Done] Remote directory browsing for all eight server protocols and AI integrations for ChatGPT sign-in and the three API-key providers.
+- 🟢 [Done] Anime.js 5 interface motion with system reduced-motion support.
 - 🟢 [Done] Resizable folder tree alongside the file views, with on-demand local and remote folder listings.
+- 🟢 [Done] Skia-based SVG, SVGZ and native LumaPaint previews and thumbnails, including the inspector.
+- 🟢 [Done] Replaceable media conversion engine with editable presets in the local file menu and inspector.
+- 🟢 [Done] PDF previews with page navigation, first-page thumbnails and inline file previews in column view.
 - 🟢 [Done] Native change monitoring for open local directory views.
 - 🟢 [Done] Configurable list columns and local item context menus. macOS uses Finder aliases, Quick Look and the system sharing picker. Linux creates symbolic links and opens an email draft for file sharing. Windows creates shortcuts. Linux and Windows preview small text files and show metadata for other items.
 - 🟢 [Done] Linux cross-filesystem moves for cut/paste and Shift-drag. Layer stages the copy using GNU coreutils, checks the source for changes and flushes the destination before removing the source. Existing names are preserved. Nested mount points must be unmounted before moving their parent.
@@ -125,4 +198,4 @@ Debian 12 ARM64 has been tested on a virtual display for startup, folder creatio
 - 🟠 [Next] Restore items from Trash and add byte-level transfer resumption where supported.
 - 🔴 [Later] Extend cross-filesystem moves to macOS and Windows.
 - ⭕️ [Pending] Windows runtime verification and end-to-end verification with live AI, Google Cloud FTP and Amazon S3 credentials.
-- 🔴 [Later] External volumes, image/PDF/video previews backed by a Rust renderer, and integration with the system file manager.
+- 🔴 [Later] External volumes, native video thumbnails, and integration with the system file manager.
